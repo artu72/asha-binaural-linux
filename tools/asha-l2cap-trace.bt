@@ -1,0 +1,144 @@
+#!/usr/bin/env bpftrace
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2026 the asha-binaural-linux contributors
+//
+// asha-l2cap-trace.bt - kernel-side view of the ASHA audio L2CAP channels
+// (LE credit based, PSM 0x0081) while streaming.
+//
+// Goal: find out why send() on the ASHA socket keeps returning EAGAIN while
+// the device has returned credits and nothing is queued in the controller.
+// The candidates are: BT_SK_SUSPEND left set (bt_sock_wait_ready() fails),
+// or socket send buffer exhaustion (sk_wmem_alloc >= sk_sndbuf, the skb
+// allocation in l2cap_chan_send() fails), e.g. skbs held for TX timestamping.
+//
+// Usage: sudo bpftrace tools/asha-l2cap-trace.bt > trace.txt
+//
+// Output (wall clock):
+//   EAGAIN  first EAGAIN after a successful send, with the channel/socket state
+//   OK      first successful send after EAGAINs, with the number of EAGAINs
+//   SUSP / RESUME  suspend/resume callbacks of the channel (credits ran out / came back)
+//   STATE   once per second while a channel is failing: same state fields
+// State fields:
+//   cred   chan->tx_credits            susp  BT_SK_SUSPEND bit of the socket
+//   wmem   sk_wmem_alloc (bytes)       sndbuf sk_sndbuf
+//   ltxq   L2CAP chan->tx_q length     errq  socket error queue length (TX timestamps)
+//   rmem   sk_rmem_alloc               dataq hci_conn->data_q length
+//   tsq    hci_conn->tx_q (tracked for completion timestamps): length/tracked
+//   sent   hci_conn->sent              le_cnt free LE buffers in the controller
+//   src    where the EAGAIN came from: wait_ready (suspend) or chan_send (alloc)
+
+config = {
+	missing_probes = "warn";
+}
+
+BEGIN
+{
+	printf("tracing ASHA L2CAP channels (PSM 0x0081); Ctrl-C to stop\n");
+}
+
+kprobe:l2cap_sock_sendmsg
+{
+	$sk = ((struct socket *)arg0)->sk;
+	$chan = ((struct l2cap_pinfo *)$sk)->chan;
+	if ($chan->psm == 0x81) {
+		@cur_sk[tid] = (uint64)$sk;
+	}
+}
+
+kretprobe:bt_sock_wait_ready
+/@cur_sk[tid]/
+{
+	if ((int64)retval == -11) {
+		@src[tid] = 1;
+	}
+}
+
+kretprobe:l2cap_chan_send
+/@cur_sk[tid]/
+{
+	if ((int64)retval == -11) {
+		@src[tid] = 2;
+	}
+}
+
+kretprobe:l2cap_sock_sendmsg
+/@cur_sk[tid]/
+{
+	$sk = (struct sock *)@cur_sk[tid];
+	$chan = ((struct l2cap_pinfo *)$sk)->chan;
+	$hcon = $chan->conn->hcon;
+	$h = $hcon->handle;
+	$src = @src[tid];
+	$unused = delete(@cur_sk[tid]);
+	$unused = delete(@src[tid]);
+
+	if ((int64)retval == -11) {
+		@eagain_sec[$h] = count();
+		@sk_of[$h] = (uint64)$sk;
+		if (@failing[$h] == 0) {
+			printf("%s EAGAIN h%d cred %d susp %d wmem %d sndbuf %d ltxq %d errq %d rmem %d dataq %d tsq %d/%d sent %d le_cnt %d src %s\n",
+				strftime("%H:%M:%S.%f", nsecs), $h, $chan->tx_credits,
+				(((struct bt_sock *)$sk)->flags >> 1) & 1,
+				$sk->sk_wmem_alloc.refs.counter, $sk->sk_sndbuf,
+				$chan->tx_q.qlen, $sk->sk_error_queue.qlen,
+				$sk->sk_backlog.rmem_alloc.counter,
+				$hcon->data_q.qlen, $hcon->tx_q.queue.qlen, $hcon->tx_q.tracked,
+				$hcon->sent, $hcon->hdev->le_cnt,
+				$src == 1 ? "wait_ready" : ($src == 2 ? "chan_send" : "other"));
+		}
+		@failing[$h]++;
+	} else {
+		if (@failing[$h] > 0) {
+			printf("%s OK     h%d after %d EAGAIN, cred %d wmem %d ltxq %d errq %d tsq %d/%d\n",
+				strftime("%H:%M:%S.%f", nsecs), $h, @failing[$h], $chan->tx_credits,
+				$sk->sk_wmem_alloc.refs.counter, $chan->tx_q.qlen,
+				$sk->sk_error_queue.qlen, $hcon->tx_q.queue.qlen, $hcon->tx_q.tracked);
+		}
+		@failing[$h] = 0;
+	}
+}
+
+kprobe:l2cap_sock_suspend_cb
+{
+	$chan = (struct l2cap_chan *)arg0;
+	if ($chan->psm == 0x81) {
+		printf("%s SUSP   h%d cred %d ltxq %d\n", strftime("%H:%M:%S.%f", nsecs),
+			$chan->conn->hcon->handle, $chan->tx_credits, $chan->tx_q.qlen);
+	}
+}
+
+kprobe:l2cap_sock_resume_cb
+{
+	$chan = (struct l2cap_chan *)arg0;
+	if ($chan->psm == 0x81) {
+		printf("%s RESUME h%d cred %d ltxq %d\n", strftime("%H:%M:%S.%f", nsecs),
+			$chan->conn->hcon->handle, $chan->tx_credits, $chan->tx_q.qlen);
+	}
+}
+
+// Once per second: state of channels that kept failing for the whole second.
+interval:s:1
+{
+	for ($kv : @eagain_sec) {
+		$h = $kv.0;
+		if ((uint64)$kv.1 >= 25) {
+			$sk = (struct sock *)@sk_of[$h];
+			$chan = ((struct l2cap_pinfo *)$sk)->chan;
+			$hcon = $chan->conn->hcon;
+			printf("%s STATE  h%d EAGAIN/s %d cred %d susp %d wmem %d sndbuf %d ltxq %d errq %d rmem %d dataq %d tsq %d/%d sent %d le_cnt %d\n",
+				strftime("%H:%M:%S.%f", nsecs), $h, (uint64)$kv.1, $chan->tx_credits,
+				(((struct bt_sock *)$sk)->flags >> 1) & 1,
+				$sk->sk_wmem_alloc.refs.counter, $sk->sk_sndbuf,
+				$chan->tx_q.qlen, $sk->sk_error_queue.qlen,
+				$sk->sk_backlog.rmem_alloc.counter,
+				$hcon->data_q.qlen, $hcon->tx_q.queue.qlen, $hcon->tx_q.tracked,
+				$hcon->sent, $hcon->hdev->le_cnt);
+		}
+	}
+	clear(@eagain_sec);
+}
+
+END
+{
+	clear(@cur_sk); clear(@src); clear(@failing); clear(@sk_of); clear(@eagain_sec);
+}

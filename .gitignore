@@ -1,0 +1,12 @@
+# local notes and test data (not published)
+CLAUDE.md
+resume
+*.btsnoop
+*.log
+*.out
+# photos, screenshots, archives
+*.jpg
+*.jpeg
+*.png
+*.tar.gz
+__pycache__/

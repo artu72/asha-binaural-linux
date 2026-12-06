@@ -1,0 +1,286 @@
+diff --git a/spa/plugins/bluez5/media-sink.c b/spa/plugins/bluez5/media-sink.c
+index b4a29f5..92c5ee7 100644
+--- a/spa/plugins/bluez5/media-sink.c
++++ b/spa/plugins/bluez5/media-sink.c
+@@ -117,6 +117,54 @@ struct port {
+ /* Catch-up allowance and per-callback burst are independent of packet expiry. */
+ #define ASHA_MAX_BACKLOG        5
+ #define ASHA_MAX_BURST          3
++/* Binaural pair: the devices play left and right in sync by seqnum, so packets
++ * with the same seqnum must carry the same audio on both sides.
++ *
++ * Both sides receive the same audio from the graph at the same time. The audio
++ * a side has not sent yet is queued: the staged packet, an encoded packet
++ * waiting for it, a partial block, pending silence and the port buffers. The
++ * seqnum that the newest received audio will get ("head") is therefore
++ *   head = (tx_seq + staged) * frames_per_packet + queued frames after it,
++ * and the labelling is consistent when both sides have the same head. It does
++ * not change when a packet is sent or expires; it does change when audio is
++ * lost without its seqnum (e.g. a port buffer was dropped), and then the side
++ * that is behind is renumbered forward.
++ *
++ * Independently, a side that has more audio queued than the other one plays
++ * it later. This includes the packets already sent but not yet delivered
++ * (kernel and controller queue, known from the TX completion timestamps): after
++ * a radio stall or a reconnection a backlog can stay there for good, since the
++ * link delivers exactly one packet per slot, and the device then receives the
++ * audio of that side later. If the excess stays (it is not caught up by bursts, e.g. because
++ * the device does not return credits faster), the oldest whole packets are
++ * dropped on that side, advancing tx_seq with them so that the head stays.
++ *
++ * The labels are aligned to the frame: whole packets by renumbering, the
++ * remainder by padding silence (or renumbering one more packet and dropping
++ * the frames in excess, whichever is shorter).
++ *
++ * Both corrections need the same value in ASHA_SEQ_CONFIRM consecutive slots,
++ * so that a graph cycle delivered between the two timer callbacks, or a side
++ * catching up with bursts (its excess shrinks), does not cause a correction.
++ */
++#define ASHA_SEQ_CONFIRM        3
++/* Audio is lost in pieces of a graph cycle, not of a packet, so the labels can
++ * also be off by a fraction of a packet. A remainder above this (3 ms at the
++ * 16 kHz of ASHA) is aligned too, by padding silence or dropping frames; the
++ * small drift between the two sides' rate control stays below it. */
++#define ASHA_ALIGN_MIN_FRAMES   48
++#define ASHA_ALIGN_JITTER       16
++#define ASHA_LATENCY_CONFIRM    5
++/* Upper bound of the audio a side keeps queued (staged packet, encoded packet,
++ * partial block, silence and port buffers), in packets. While a packet is held
++ * (no credits) the sink stops consuming its input; without a bound the port
++ * buffers run out and the converter drops the newest graph cycles, leaving a hole
++ * that the alignment then fills with silence, while this side plays up to the
++ * whole pool later than the other one. Above the bound the oldest whole packets
++ * are dropped here instead, advancing tx_seq with them, so the labels stay right,
++ * the input is always consumed and the extra delay is bounded. It covers a
++ * packet held up to ASHA_PACKET_HOLD_TIMEOUT plus the nominal queue. */
++#define ASHA_MAX_QUEUE          6
+ 
+ struct spa_bt_asha {
+ 	struct {
+@@ -138,6 +186,15 @@ struct spa_bt_asha {
+ 	uint64_t blocked_since;
+ 	uint64_t packet_blocked_at;
+ 	uint8_t tx_seq;
++	/* Binaural alignment: candidate correction (packets) and slots it was seen. */
++	int32_t relabel;
++	int32_t relabel_frac;
++	uint32_t relabel_count;
++	int32_t excess;
++	uint32_t excess_count;
++	/* Packets dropped over ASHA_MAX_QUEUE, not logged yet, and last log time. */
++	uint32_t capped;
++	uint64_t capped_log;
+ 	/* Catch-up opportunities, not a retry count or measured PCM queue depth. */
+ 	uint8_t backlog;
+ 
+@@ -1604,6 +1661,176 @@ static void asha_update_rate(struct impl *this, uint64_t now, int64_t realtime)
+ 			this, value / SPA_NSEC_PER_MSEC, (this->port.ratectl.corr - 1) * 1e6);
+ }
+ 
++/* Frames received from the graph but not yet in the staged packet. */
++static uint32_t asha_queued_frames(struct impl *this)
++{
++	struct port *port = &this->port;
++	struct buffer *b;
++	uint64_t bytes = 0;
++	uint32_t frames;
++
++	spa_list_for_each(b, &port->ready, link)
++		bytes += b->buf->datas[0].chunk->size;
++	if (!spa_list_is_empty(&port->ready))
++		bytes -= SPA_MIN(bytes, (uint64_t)port->ready_offset);
++	bytes += this->tmp_buffer_used;
++	if (this->need_flush)
++		bytes += (uint64_t)this->block_count * this->block_size;
++
++	frames = port->frame_size ? (uint32_t)(bytes / port->frame_size) : 0;
++	return frames + this->silence_frames;
++}
++
++/* Packets sent but not yet completed (0 without TX completion timestamps).
++ * A device has at most a few credits, so a larger count means completions are
++ * not coming in: then it is not used. */
++#define ASHA_MAX_INFLIGHT       16
++static uint32_t asha_inflight(struct impl *this)
++{
++	if (!this->tx_latency.enabled || this->tx_latency.queue > ASHA_MAX_INFLIGHT)
++		return 0;
++	return this->tx_latency.queue;
++}
++
++/* Drop the oldest n whole packets of queued audio, advancing tx_seq with them. */
++static uint32_t asha_drop_packets(struct impl *this, uint32_t n, uint32_t fpp)
++{
++	struct spa_bt_asha *asha = this->asha;
++	uint32_t dropped = 0, queued;
++
++	if (n > 0 && asha->flush_pending) {
++		asha->flush_pending = false;
++		asha->packet_blocked = false;
++		asha->backlog = 0;
++		asha->tx_seq++;
++		dropped++;
++	}
++	if (dropped < n && this->need_flush) {
++		reset_buffer(this);
++		asha->tx_seq++;
++		dropped++;
++	}
++	queued = asha_queued_frames(this) - this->tmp_buffer_used / SPA_MAX(this->port.frame_size, 1u);
++	while (dropped < n && queued >= fpp) {
++		drop_frames(this, fpp);
++		queued -= fpp;
++		asha->tx_seq++;
++		dropped++;
++	}
++	return dropped;
++}
++
++/* Keep at most ASHA_MAX_QUEUE packets of audio queued, dropping the oldest. */
++static void asha_bound_queue(struct impl *this, uint64_t now)
++{
++	struct spa_bt_asha *asha = this->asha;
++	uint32_t fpp, queued, n;
++
++	if (this->block_size == 0 || this->port.frame_size == 0 || asha->stalled)
++		return;
++	fpp = this->block_size / this->port.frame_size;
++	queued = (asha->flush_pending ? fpp : 0) + asha_queued_frames(this);
++	if (queued > ASHA_MAX_QUEUE * fpp) {
++		n = (queued - ASHA_MAX_QUEUE * fpp + fpp - 1) / fpp;
++		asha->capped += asha_drop_packets(this, n, fpp);
++		asha->excess_count = 0;
++	}
++	if (asha->capped > 0 && now - asha->capped_log >= SPA_NSEC_PER_SEC) {
++		spa_log_warn(this->log, "%p: ASHA queue over %d packets; dropped %u oldest, "
++				"seqnum now %u for %s", this, ASHA_MAX_QUEUE, asha->capped,
++				asha->tx_seq, this->transport ? this->transport->device->address : "?");
++		asha->capped = 0;
++		asha->capped_log = now;
++	}
++}
++
++static void asha_align_pair(struct impl *this, const char *address)
++{
++	struct spa_bt_asha *asha = this->asha;
++	struct impl *other = find_other_asha(this);
++	struct spa_bt_asha *oa = other ? other->asha : NULL;
++	uint32_t fpp, q_this, q_other;
++	int64_t d_head, d_queue;
++	int32_t relabel, frac, excess;
++
++	if (!oa || !other->transport_started || !other->started || oa->stalled ||
++			this->block_size == 0 || this->port.frame_size == 0 ||
++			this->block_size != other->block_size ||
++			this->port.frame_size != other->port.frame_size) {
++		asha->relabel_count = asha->excess_count = 0;
++		return;
++	}
++	fpp = this->block_size / this->port.frame_size;
++
++	/* Audio not yet delivered: queued here, staged, and sent but not yet
++	 * completed. Sending moves a packet from one to the other, so it does not
++	 * matter whether the other side has already sent in this slot. */
++	q_this = (asha->flush_pending ? fpp : 0) + asha_queued_frames(this) +
++			asha_inflight(this) * fpp;
++	q_other = (oa->flush_pending ? fpp : 0) + asha_queued_frames(other) +
++			asha_inflight(other) * fpp;
++
++	/* head(other) - head(this), in frames */
++	d_head = (int64_t)(int8_t)((uint8_t)(oa->tx_seq + oa->flush_pending) -
++			(uint8_t)(asha->tx_seq + asha->flush_pending)) * fpp +
++			(int64_t)asha_queued_frames(other) - (int64_t)asha_queued_frames(this);
++	d_queue = (int64_t)q_this - (int64_t)q_other;
++
++	/* Our labels are behind by d_head frames: renumber forward by whole
++	 * packets and align the remainder (the other side handles the opposite
++	 * case on its own). */
++	relabel = frac = 0;
++	if (d_head >= ASHA_ALIGN_MIN_FRAMES) {
++		relabel = (int32_t)(d_head / fpp);
++		frac = (int32_t)(d_head - (int64_t)relabel * fpp);
++		if (frac > (int32_t)fpp / 2) {
++			relabel++;
++			frac -= (int32_t)fpp;
++		}
++	}
++	if ((relabel != 0 || frac != 0) && relabel == asha->relabel &&
++			SPA_ABS(frac - asha->relabel_frac) <= ASHA_ALIGN_JITTER) {
++		if (++asha->relabel_count >= ASHA_SEQ_CONFIRM) {
++			spa_log_warn(this->log, "%p: ASHA seqnum %u labels audio %d packets %+d frames "
++					"behind the other side; skipping to %u, %s %d frames for %s", this,
++					asha->tx_seq, relabel, frac, (uint8_t)(asha->tx_seq + relabel),
++					frac >= 0 ? "padding" : "dropping", SPA_ABS(frac), address);
++			asha->tx_seq += relabel;
++			if (frac > 0)
++				this->silence_frames += frac;
++			else if (frac < 0)
++				drop_frames(this, -frac);
++			relabel = frac = 0;
++			asha->relabel_count = 0;
++		}
++	} else {
++		asha->relabel_count = (relabel != 0 || frac != 0) ? 1 : 0;
++	}
++	asha->relabel = relabel;
++	asha->relabel_frac = frac;
++
++	/* We play later than the other side: drop the excess, unless a held
++	 * packet may still be caught up. A difference of up to one packet is
++	 * not a delay but the phase of the two links' connection events in the
++	 * 20 ms slot (with a CE length they are kept apart, and a packet waits
++	 * in the controller for its own link's event): it is the same for every
++	 * packet, dropping does not change it, so it is tolerated. */
++	excess = d_queue >= 2 * (int64_t)fpp ? (int32_t)(d_queue / fpp) - 1 : 0;
++	if (excess > 0 && excess == asha->excess && !asha->packet_blocked) {
++		if (++asha->excess_count >= ASHA_LATENCY_CONFIRM) {
++			uint32_t n = asha_drop_packets(this, excess, fpp);
++			spa_log_warn(this->log, "%p: ASHA %d packets more queued than the other "
++					"side; dropped %u, seqnum now %u for %s", this, excess, n,
++					asha->tx_seq, address);
++			excess = 0;
++			asha->excess_count = 0;
++		}
++	} else {
++		asha->excess_count = excess > 0 ? 1 : 0;
++	}
++	asha->excess = excess;
++}
++
+ static void media_asha_flush_timeout(struct spa_source *source)
+ {
+ 	struct impl *this = source->data;
+@@ -1662,8 +1889,23 @@ static void media_asha_flush_timeout(struct spa_source *source)
+ 			update_packet_delay(this, ASHA_CONN_INTERVAL);
+ 			spa_log_warn(this->log, "%p: ASHA staged packet expired; dropping seqnum %u for %s",
+ 					this, asha->tx_seq, address);
++			/* The audio of the dropped packet is gone: skip its sequence
++			 * number too, so the receiver sees the loss and the seqnum keeps
++			 * matching the audio position. With a binaural pair both sides
++			 * then keep sending the same seqnum for the same audio, which the
++			 * devices use to play left and right in sync.
++			 */
++			asha->tx_seq++;
+ 			goto skip_flush;
+ 		}
++		if (sends == 0) {
++			asha_align_pair(this, address);
++			/* Old packets were dropped: send the next one in this slot. */
++			if (!asha->flush_pending)
++				flush_data(this, now);
++			if (!asha->flush_pending)
++				goto skip_flush;
++		}
+ 		asha->buf[0] = asha->tx_seq;
+ 		spa_system_clock_gettime(this->data_system, CLOCK_REALTIME, &ts);
+ 		written = spa_bt_send(asha->flush_source.fd, asha->buf,
+@@ -2709,6 +2951,9 @@ static int impl_node_process(void *object)
+ 		this->asha->set_timer = true;
+ 	}
+ 
++	if (this->codec->kind == MEDIA_CODEC_ASHA)
++		asha_bound_queue(this, this->current_time);
++
+ 	spa_log_trace(this->log, "%p: on process time:%"PRIu64, this, this->process_time);
+ 	if ((res = flush_data(this, this->current_time)) < 0) {
+ 		io->status = res;

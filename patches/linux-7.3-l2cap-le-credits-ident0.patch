@@ -1,0 +1,18 @@
+--- a/net/bluetooth/l2cap_core.c
++++ b/net/bluetooth/l2cap_core.c
+@@ -5855,7 +5855,14 @@
+ 
+ 	BT_DBG("code 0x%2.2x len %d id 0x%2.2x", cmd->code, len, cmd->ident);
+ 
+-	if (len != skb->len || !cmd->ident) {
++	/* Identifier 0x00 is invalid, but some devices (e.g. Cochlear Nucleus
++	 * 7/8 sound processors streaming over ASHA) use it when their
++	 * identifier counter wraps. LE Flow Control Credit has no response,
++	 * so the identifier is not needed to process it; dropping it loses
++	 * the credits and eventually stalls the channel.
++	 */
++	if (len != skb->len ||
++	    (!cmd->ident && cmd->code != L2CAP_LE_CREDITS)) {
+ 		BT_DBG("corrupted command");
+ 		goto drop;
+ 	}

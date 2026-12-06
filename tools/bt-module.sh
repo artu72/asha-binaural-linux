@@ -1,0 +1,101 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026 the asha-binaural-linux contributors
+#
+# bt-module.sh - install a locally patched bluetooth.ko on a Secure Boot system,
+# signed with a key already enrolled in MOK (by default the akmods key), reload
+# the Bluetooth stack, or roll back to the distribution module.
+#
+# Usage (as root):
+#   bt-module.sh install <bluetooth.ko>   sign a copy and install it in updates/
+#   bt-module.sh reload                   unload and reload the Bluetooth modules
+#   bt-module.sh status                   which bluetooth.ko is installed / loaded
+#   bt-module.sh rollback                 remove the patched module, back to the distro one
+#
+# Environment: SIGN_KEY, SIGN_CERT (default: akmods key pair), KVER (default: uname -r).
+set -euo pipefail
+
+KVER=${KVER:-$(uname -r)}
+SIGN_KEY=${SIGN_KEY:-/etc/pki/akmods/private/private_key.priv}
+SIGN_CERT=${SIGN_CERT:-/etc/pki/akmods/certs/public_key.der}
+SIGN_FILE=/usr/src/kernels/$KVER/scripts/sign-file
+DEST=/lib/modules/$KVER/updates/bluetooth.ko
+# Modules that depend on bluetooth.ko and must go away before it can be unloaded.
+DEPENDENTS="btusb btintel btrtl btbcm btmtk rfcomm bnep hidp bluetooth_6lowpan"
+
+die() { echo "error: $*" >&2; exit 1; }
+[ "$(id -u)" = 0 ] || die "run as root"
+
+status() {
+	echo "kernel:            $KVER"
+	echo "module for modprobe: $(modinfo -k "$KVER" -n bluetooth)"
+	echo "  signer:          $(modinfo -k "$KVER" -F signer bluetooth)"
+	echo "  srcversion:      $(modinfo -k "$KVER" -F srcversion bluetooth)"
+	if [ -r /sys/module/bluetooth/srcversion ]; then
+		echo "loaded srcversion: $(cat /sys/module/bluetooth/srcversion)"
+	else
+		echo "loaded:            no"
+	fi
+}
+
+case "${1:-}" in
+install)
+	src=${2:-}
+	[ -f "$src" ] || die "usage: $0 install <bluetooth.ko>"
+	[ -x "$SIGN_FILE" ] || die "$SIGN_FILE missing (kernel-devel-$KVER installed?)"
+	[ -r "$SIGN_KEY" ] && [ -r "$SIGN_CERT" ] || die "signing key/cert not readable: $SIGN_KEY $SIGN_CERT"
+	[ "$(modinfo -F vermagic "$src" | awk '{print $1}')" = "$KVER" ] || die "$src was not built for $KVER"
+	echo "== checking that the signing certificate is enrolled in MOK"
+	# mokutil --test-key exits non-zero when the key IS enrolled: check its output only.
+	mok=$(mokutil --test-key "$SIGN_CERT" 2>&1 || true)
+	echo "$mok"
+	echo "$mok" | grep -q "already enrolled" ||
+		die "$SIGN_CERT is not enrolled: mokutil --import $SIGN_CERT, then reboot and enroll it"
+	tmp=$(mktemp --suffix=.ko)
+	trap 'rm -f "$tmp"' EXIT
+	# Strip debug info first: signing must be the last change to the file.
+	strip --strip-debug -o "$tmp" "$src"
+	"$SIGN_FILE" sha256 "$SIGN_KEY" "$SIGN_CERT" "$tmp"
+	echo "== signer: $(modinfo -F signer "$tmp")"
+	install -D -m 0644 "$tmp" "$DEST"
+	depmod -a "$KVER"
+	if lsinitrd "/boot/initramfs-$KVER.img" 2>/dev/null | grep -q "/bluetooth.ko"; then
+		echo "warning: bluetooth.ko is in the initramfs; run 'dracut -f --kver $KVER' or the old module may load at boot"
+	fi
+	status
+	echo "== installed. Now: $0 reload (or reboot)"
+	;;
+reload)
+	echo "== stopping asha-auto and bluetooth"
+	systemctl stop asha-auto.service 2>/dev/null || true
+	systemctl stop bluetooth.service
+	echo "== unloading Bluetooth modules"
+	for m in $DEPENDENTS; do
+		if [ -d "/sys/module/$m" ]; then modprobe -r "$m" || die "cannot unload $m (in use?)"; fi
+	done
+	if [ -d /sys/module/bluetooth ]; then modprobe -r bluetooth || die "cannot unload bluetooth (in use?)"; fi
+	echo "== loading"
+	modprobe btusb
+	modprobe rfcomm 2>/dev/null || true
+	modprobe bnep 2>/dev/null || true
+	sleep 1
+	dmesg | tail -n 30 | grep -iE "bluetooth|module verification|key was rejected|signature" || true
+	status
+	systemctl start bluetooth.service
+	systemctl start asha-auto.service 2>/dev/null || true
+	echo "== done. As the user: systemctl --user restart pipewire pipewire-pulse wireplumber"
+	;;
+status)
+	status
+	;;
+rollback)
+	rm -f "$DEST"
+	depmod -a "$KVER"
+	status
+	echo "== removed. Now: $0 reload (or reboot)"
+	;;
+*)
+	sed -n '5,16p' "$0" | sed 's/^# \{0,1\}//'
+	exit 1
+	;;
+esac

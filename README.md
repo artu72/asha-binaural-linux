@@ -1,0 +1,485 @@
+# asha-binaural-linux
+
+Binaural ASHA streaming on Linux.
+
+Stream audio from a Linux PC **directly** to a pair of hearing devices —
+cochlear implant sound processors or hearing aids — using Google's ASHA
+protocol (Audio Streaming for Hearing Aids), with no streamer, dongle or phone
+in between.
+
+Linux already has ASHA support (BlueZ + PipeWire). With **one** device it works
+well once a few PipeWire fixes are in place. With **two** devices (left + right)
+it did not work in practice: one side received only half of the audio packets,
+a side could stall for good, and even when both sides received everything, left
+and right drifted out of sync. This repository documents why, and provides the
+fixes (two kernel patches, two PipeWire patches) and a small helper service that
+make binaural streaming work.
+
+> **Status: experimental.** Tested on one setup (see below), by a bilateral
+> cochlear implant user, with listening tests and Bluetooth captures. Reports
+> from other devices and adapters are very welcome — see
+> [Reporting results](#reporting-results).
+
+> **Safety:** everything here runs on the PC side only (kernel, BlueZ settings,
+> PipeWire). The hearing devices are never modified: they receive audio exactly
+> as they would from an Android phone, over standard Bluetooth Low Energy and
+> the published ASHA specification. The worst case is that audio from the PC
+> does not work.
+
+---
+
+## Tested setup
+
+| Component | Version / model |
+|---|---|
+| Devices | Cochlear Nucleus 7 (left) + Cochlear Nucleus 8 (right), same HiSyncId |
+| OS | Fedora 45, kernel 7.3.7, Secure Boot enabled |
+| Kernel Bluetooth | `bluetooth.ko` rebuilt with the two patches in `patches/` (signed for Secure Boot) |
+| BlueZ | 5.88 (Fedora package, unmodified), `Experimental = true` |
+| PipeWire | 1.6.12 + the two patches in `patches/` |
+| Bluetooth adapter | Intel AX210 (PCIe/M.2, USB `8087:0032`) |
+
+Result: both sides at the full 50 packets/s, no stalls, left/right audio offset
+within ±3 ms (measured on the captured audio with `tools/asha-lrsync.py`), quick
+recovery after the radio fades caused by turning the head. What remains are
+short glitches during real radio fades.
+
+## Which devices use ASHA?
+
+ASHA is used by many hearing aids and cochlear implant processors that support
+direct streaming from Android, for example Cochlear (Nucleus 7, Kanso 2,
+Nucleus 8), MED-EL (SONNET series via AudioStream), Oticon and Philips
+(Demant), ReSound (GN), Starkey and Signia. Devices from the Sonova group
+(Phonak, Unitron) use Bluetooth Classic instead and already work on Linux as
+ordinary Bluetooth headsets.
+
+Bimodal users (an implant on one side and a hearing aid on the other, both
+ASHA) are exactly the "two devices" case this project is about.
+
+## Bluetooth adapter: this matters
+
+ASHA sends a 161-byte audio packet every 20 ms per device. The adapter must be
+able to carry that over LE.
+
+| Adapter | Result |
+|---|---|
+| TP-Link UB500 (Realtek RTL8761BU, 27-byte LE ACL buffer) | **Unusable**: each packet is split into 7 fragments; too slow, no audio or noise only |
+| Intel AX210 (LE ACL MTU 251) | **Works** |
+| Intel Wireless-AC 9560 (older notebook) | **Unreliable**: drops the link when connection parameters are updated while the device uses peripheral latency |
+
+**Start here:** check your adapter before anything else (no devices needed):
+
+```bash
+sudo python3 asha-check.py          # or: asha-check.py hci1 for a second adapter
+```
+
+It reads the LE buffer size, Data Length Extension and 2M PHY support and
+prints a verdict. Example on real hardware:
+
+```
+Adapter hci1
+  ID:                 usb 2357:0604
+  Manufacturer:       Realtek (93)
+  LE ACL buffer:      27 bytes x 8 packets
+Verdict: NOT SUITABLE
+  - LE buffer of 27 bytes: each ASHA packet (167 bytes) is split in 7 fragments.
+```
+
+An LE buffer of 251 bytes is good; 27 is not.
+
+---
+
+## What was wrong, and what fixes it
+
+### 1. PipeWire 1.6.x lacks upstream ASHA fixes (single device)
+
+With PipeWire 1.6.12 a single device played for ~90 s, then became distorted
+and finally silent. Upstream PipeWire (master) already contains fixes that pace
+ASHA packets from the controller's completion feedback and hold the sequence
+number while the socket is busy. `patches/pipewire-1.6.12-asha-backport.patch`
+backports them to 1.6.12.
+
+### 2. The kernel drops LE credits with identifier 0 (stalls)
+
+ASHA audio flows over an LE credit-based L2CAP channel: the device returns
+credits with *LE Flow Control Credit* signalling packets. The Cochlear
+processors increment the signalling identifier of these packets and, after
+`0xff`, wrap to `0x00`. Identifier 0 is not valid, and `l2cap_le_sig_channel()`
+(`net/bluetooth/l2cap_core.c`) silently drops any LE signalling command with
+identifier 0. So once every 256 credit packets (about every 10 s) two credits
+are lost. With fewer credits the PC sends in pairs and the sides drift apart;
+when the credits reach 0 the channel is suspended for good and `send()` returns
+`EAGAIN` forever: the stream stalls.
+
+Evidence: in a capture, every credit packet the kernel did not apply had
+identifier `0x00` (17 of 17 on one side, 19 of 19 on the other); with the patch,
+the credits applied by the kernel (traced with `tools/asha-l2cap-trace.bt`)
+equal the credit packets received, identifier-0 ones included (e.g. 8049/8049
+and 8063/8063 in a 5-minute test), and there are no stalls.
+
+`patches/linux-7.3-l2cap-le-credits-ident0.patch` accepts identifier 0 for
+*LE Flow Control Credit* only, which has no response and does not need the
+identifier.
+
+### 3. Overlapping connection events (two devices)
+
+ASHA requires a 20 ms connection interval (the device derives its audio timing
+from the link-layer timing, and one audio frame must match one interval — we
+verified that a 10 ms interval makes the device consume audio ~3% too fast).
+
+With two links at the same 20 ms interval, the controller may schedule their
+connection events on top of each other and then serve one of them only every
+other event: that side gets ~25 packets/s instead of 50.
+
+The kernel sends `LE Connection Update` with **Minimum/Maximum CE Length = 0**,
+i.e. it gives the controller no hint of how long each event needs. Re-issuing
+the update with a CE length of 3.75 ms (`0x0006`) makes the controller place the
+two links apart: both sides then run at 50 packets/s. This was reproducible on
+every attempt, while the same update with CE length 0 left one side at
+~25 packets/s.
+
+Two ways to get there:
+
+* **`patches/linux-7.3-le-conn-update-ce-len.patch`** adds a module parameter,
+  `bluetooth.le_conn_ce_len` (units of 0.625 ms, default 0 = unchanged
+  behaviour), used for every LE Connection Update the kernel sends (the one
+  BlueZ requests at stream start and the ones the devices request). With
+  `le_conn_ce_len=6` the update at stream start already has the right CE
+  length. Without it, the update with CE length 0 at every stream start made one
+  side run at half rate, with ~200 ms of extra delay, for 0.6–2 s until the
+  corrected update took effect.
+* **`asha-auto.py`** (below) re-issues the update from user space with a raw HCI
+  command right after BlueZ's. It works with an unpatched kernel, apart from
+  that short transient at stream start; with the patched kernel it sees that
+  the update already has the CE length and does nothing.
+
+### 4. Left/right synchronisation (PipeWire)
+
+The two devices of a pair play left and right in sync using the ASHA sequence
+number: packets with the same sequence number must carry the same audio on both
+sides, and the audio must reach both devices at the same time. In our listening
+tests a difference of 3 packets (60 ms) was already heard as out of sync.
+
+`patches/pipewire-1.6.12-asha-seq-sync.patch` (applies on top of the backport):
+
+* skips the sequence number of an expired, dropped packet, so that the
+  numbering keeps matching the audio position;
+* compares the two sides by the *head*, the sequence number that the newest
+  audio received from the graph will get (`(tx_seq + staged) × 320 + queued
+  frames`): both sides get the same audio at the same time, so equal heads mean
+  equal labels. If a side lost audio (e.g. a port buffer was dropped), it is
+  renumbered forward, aligned to the frame (silence is padded or frames are
+  dropped for the remainder);
+* compares how much audio each side has not delivered yet (queued in PipeWire
+  plus sent but not yet completed by the controller): a side with more is
+  played later by its device. After a radio fade the excess is dropped (oldest
+  first, advancing the sequence number with it). A difference of up to one
+  packet is tolerated: it is the phase of the two links' connection events in
+  the 20 ms slot, not a delay;
+* bounds the audio queued per side to 6 packets (120 ms): while a packet is held
+  (no credits) the sink stops consuming its input, and without a bound the
+  converter in front of it dropped the *newest* graph cycles, leaving holes that
+  had to be filled with silence. Above the bound the oldest packets are dropped
+  instead.
+
+Corrections are logged at warning level (`journalctl --user -u wireplumber`):
+"labels audio N packets … behind", "N packets more queued than the other side",
+"queue over 6 packets", "staged packet expired".
+
+### 5. Helper service: `asha-auto`
+
+`asha-auto.py` watches the HCI traffic (through `btmon`) and:
+
+* applies the ASHA radio parameters (20 ms, peripheral latency 10, supervision
+  timeout 1000 ms, CE length 3.75 ms) at stream start, unless the kernel already
+  did (see 3);
+* brings the devices back to those parameters while audio is stopped (they ask
+  for 30 ms / latency 5), so the next stream starts with them in place;
+* *rate watchdog*: if one side stays at a steady 22–31 packets/s while the
+  other runs at ~50/s, the links' events are colliding: it re-applies the
+  parameters to the slow side only. Other rates are radio fades and are left
+  alone (an update during a fade can drop the link);
+* optionally (`--channels`, see below) restricts the controller's channel map;
+* logs disconnections with their reason.
+
+### 6. Optional: channel map near busy 2.4 GHz Wi-Fi
+
+The AX210 always used 15 of the 37 BLE data channels and changed the set about
+every 2 seconds, avoiding the middle of the band where the Wi-Fi networks were.
+Every change is a link-layer procedure that both devices must catch. With
+`asha-auto.py --channels 0-6,30-36` the controller is restricted to the two band
+edges (2404–2416 and 2466–2478 MHz): the channel map then stayed fixed. This
+only helps if your own 2.4 GHz Wi-Fi is off or on channel 6 (the middle);
+measure first with `sudo tools/asha-rssi.sh -m` (channels in use, live). It is
+off by default and not needed for the fixes above: without it the controller
+picks the channels on its own. In any case, keep the Bluetooth adapter and its
+antennas away from the Wi-Fi router.
+
+---
+
+## Installation (Fedora)
+
+### 1. Enable experimental features in BlueZ
+
+ASHA support in BlueZ currently requires experimental mode. In
+`/etc/bluetooth/main.conf`, section `[General]`:
+
+```ini
+Experimental = true
+```
+
+then `sudo systemctl restart bluetooth`.
+
+### 2. Build PipeWire with the patches
+
+```bash
+sudo dnf install rpm-build rpmdevtools dnf-plugins-core
+rpmdev-setuptree
+cd ~/rpmbuild/SRPMS && dnf download --source pipewire
+rpm -i pipewire-1.6.12-*.src.rpm
+cp patches/pipewire-1.6.12-asha-*.patch ~/rpmbuild/SOURCES/
+
+cd ~/rpmbuild/SPECS
+# add the patches after each Source0 line (the spec has two branches)
+sed -i '/^Source0:/a Patch9001:      pipewire-1.6.12-asha-backport.patch\nPatch9002:      pipewire-1.6.12-asha-seq-sync.patch' pipewire.spec
+# mark the release so the packages are recognisable
+sed -i 's/^Release:\(\s*\)%{baserelease}/Release:\1%{baserelease}.99.asha/' pipewire.spec
+
+sudo dnf builddep pipewire.spec
+rpmbuild -bb pipewire.spec
+
+# upgrade only the PipeWire packages already installed
+sudo dnf upgrade $(for p in $(rpm -qa 'pipewire*' --qf '%{name}\n'); do \
+  ls ~/rpmbuild/RPMS/*/${p}-1.6.12-*.99.asha*.rpm 2>/dev/null; done)
+systemctl --user restart pipewire pipewire-pulse wireplumber
+sudo systemctl restart bluetooth
+```
+
+To go back to the distribution packages: `sudo dnf distro-sync 'pipewire*'`.
+
+Note: a Fedora update of PipeWire replaces the patched packages; rebuild with
+the same steps (the patches may need refreshing for a newer version).
+
+### 3. Rebuild the kernel Bluetooth module (recommended)
+
+Only `bluetooth.ko` is rebuilt, from the source of the running kernel; with
+Secure Boot it must be signed with a key enrolled in MOK. `tools/bt-module.sh`
+signs it with the akmods key (`/etc/pki/akmods/`, created by `akmods` and
+enrolled with `mokutil --import`), installs it in `/lib/modules/$(uname -r)/updates/`
+and reloads the Bluetooth stack.
+
+```bash
+V=$(uname -r); V=${V%.*}                      # e.g. 7.3.7-300.fc45
+sudo dnf install kernel-devel-$(uname -r)
+mkdir -p ~/kernel-bt && cd ~/kernel-bt
+dnf download --source --enablerepo='fedora-source,updates-source' kernel-$V
+rpm2cpio kernel-$V.src.rpm | cpio -idm --quiet 'linux-*.tar.xz'
+tar xf linux-${V%%-*}.tar.xz linux-${V%%-*}/net/bluetooth
+cd linux-${V%%-*}
+patch -p1 < /path/to/asha-binaural-linux/patches/linux-7.3-l2cap-le-credits-ident0.patch
+patch -p1 < /path/to/asha-binaural-linux/patches/linux-7.3-le-conn-update-ce-len.patch
+make -C /lib/modules/$(uname -r)/build M=$PWD/net/bluetooth modules -j$(nproc)
+```
+
+Fedora does not modify `net/bluetooth`, so the upstream tarball is enough
+(check with `grep '^diff --git a/net/bluetooth' patch-*-redhat.patch` in the
+source RPM).
+
+The out-of-tree build skips BTF (no `vmlinux` in kernel-devel). BTF is only
+needed for `tools/asha-l2cap-trace.bt`; to add it (`sudo dnf install pahole`),
+with the flags of the kernel's `scripts/Makefile.btf`:
+
+```bash
+B=/usr/src/kernels/$(uname -r)
+PAHOLE=pahole PAHOLE_FLAGS="-j$(nproc) --btf_features=encode_force,var,float,enum64,decl_tag,type_tag,optimized_func,consistent_func --btf_features=layout --lang_exclude=rust" \
+  RESOLVE_BTFIDS=$B/tools/bpf/resolve_btfids/resolve_btfids RESOLVE_BTFIDS_FLAGS=--distill_base OBJCOPY=objcopy objtree=$B \
+  sh $B/scripts/gen-btf.sh --btf_base /sys/kernel/btf/vmlinux net/bluetooth/bluetooth.ko
+```
+
+Install, set the CE length and reload (stop audio and `btmon` first):
+
+```bash
+echo 'options bluetooth le_conn_ce_len=6' | sudo tee /etc/modprobe.d/asha-bluetooth.conf
+systemctl --user stop wireplumber pipewire-pulse pipewire pipewire.socket pipewire-pulse.socket
+sudo tools/bt-module.sh install net/bluetooth/bluetooth.ko
+sudo tools/bt-module.sh reload
+cat /sys/module/bluetooth/parameters/le_conn_ce_len      # 6
+systemctl --user start pipewire.socket pipewire-pulse.socket wireplumber
+```
+
+`sudo tools/bt-module.sh status` shows which module is installed and loaded,
+`rollback` goes back to the distribution module. The rebuilt module is valid for
+that kernel only: after a kernel update, rebuild it.
+
+### 4. Install the helper service
+
+`asha-auto.py` needs `btmon` and `hcitool` (`sudo dnf install bluez-deprecated`).
+
+```bash
+sudo install -m 755 asha-auto.py /usr/local/sbin/asha-auto.py
+sudo install -m 644 asha-auto.service /etc/systemd/system/asha-auto.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now asha-auto.service
+journalctl -u asha-auto -f      # watch what it does
+```
+
+To add options (e.g. the channel map), use a drop-in:
+
+```bash
+sudo systemctl edit asha-auto
+# [Service]
+# ExecStart=
+# ExecStart=/usr/bin/python3 /usr/local/sbin/asha-auto.py --quiet --channels 0-6,30-36
+```
+
+Disable with `sudo systemctl disable --now asha-auto`.
+
+### 5. Pair the devices
+
+Put the devices in pairing mode (see the manufacturer's instructions) and turn
+off Bluetooth on your phone, so they do not reconnect to it.
+
+```bash
+bluetoothctl
+scan on                    # wait until the devices appear
+pair  <address>
+trust <address>
+connect <address>          # repeat for the second device
+scan off
+```
+
+When both devices of a pair are connected, WirePlumber creates a combined sink
+(under *Filters* in `wpctl status`). Make it the default output:
+
+```bash
+wpctl status
+wpctl set-default <id of bluez_output....>
+```
+
+## Usage and diagnostics
+
+Normal use: connect the devices, play audio.
+
+To see what is happening, run the monitor in observe-only mode (the service
+keeps doing the work):
+
+```bash
+sudo python3 asha-auto.py --no-apply
+```
+
+```
+21:58:33 left  (2048) 20.00ms L10 TX  50 OK  50 CR  50 | right (2049) 20.00ms L10 TX  50 OK  50 CR  50 | dSEQ +1
+```
+
+* `TX` audio packets sent per second, `OK` packets completed by the controller,
+  `CR` LE credits returned by the device — all should be ~50.
+* `20.00ms L10` current connection interval and peripheral latency.
+* `dSEQ` difference between the two sides' sequence numbers. It should stay
+  small (|dSEQ| ≤ 2). The two sides send at slightly different moments within
+  each 20 ms slot, so perfect alignment can read as 0 or ±1.
+
+Devices are shown by the last digits of their address; give them labels with
+`--name ADDR=LABEL` (repeatable), e.g.
+`--name AA:BB:CC:DD:EE:01=left --name AA:BB:CC:DD:EE:02=right`.
+
+Other options: `--ce 0` (comparison test without the CE length),
+`--no-pre` (do not touch the parameters while audio is stopped), `--timeout MS`,
+`--channels LIST`, `--quiet` (events only; used by the service).
+
+### Tools
+
+| Tool | Purpose |
+|---|---|
+| `tools/asha-rssi.sh [-m]` | live RSSI of each LE link (to place the adapter's antennas); `-m` (root) adds the channel map |
+| `tools/asha-snoop.py` | offline analysis of a btmon capture: parameter updates with CE length, PHY updates, disconnections, per-second TX/completions/credits and sequence numbers |
+| `tools/asha-lrsync.py` | measures the real left/right audio offset in a capture: decodes the G.722 audio of both sides (ffmpeg) and cross-correlates packets with the same sequence number |
+| `tools/asha-l2cap-trace.bt` | bpftrace: suspend/resume of the ASHA L2CAP channels with their credits, and `EAGAIN` with the socket state (needs BTF in `bluetooth.ko`) |
+| `tools/bt-module.sh` | install/sign, reload, status and rollback of a rebuilt `bluetooth.ko` |
+| `asha-param.sh` | changes the parameters (or PHY) of one link by hand, e.g. `sudo ./asha-param.sh conn 2048 20 10 1000 3.75` |
+
+A test session that worked well for us: `sudo btmon -w test.btsnoop`, the
+monitor above, `sudo tools/asha-rssi.sh -m`, five minutes of speech with a few
+head turns, then `tools/asha-snoop.py` and `tools/asha-lrsync.py` on the capture
+and `journalctl --user -u wireplumber` for the corrections.
+
+## Troubleshooting
+
+* **`bluetoothctl connect` says "Connection successful" but `hcitool con` shows
+  nothing**: BlueZ kept a stale state (e.g. after a device's battery died or
+  after restarting PipeWire). Run `sudo systemctl restart bluetooth`.
+* **The adapter does not power on** and the kernel logs
+  `Opcode 0x0c03 failed: -110` (HCI Reset timeout, firmware stuck):
+  `sudo systemctl stop bluetooth; sudo modprobe -r btusb && sudo modprobe btusb;
+  sudo systemctl start bluetooth`.
+* **A device does not reconnect**: `connect` may need an active scan
+  (`scan on` first), and the phone's Bluetooth must be off.
+* **One side at ~25 packets/s**: check that the CE length is applied
+  (`le_conn_ce_len`, or `asha-auto` logging "requested ... CE 3.75 ms").
+* **The stream stalls after a while** (one side silent, `send()` busy):
+  identifier-0 credits being dropped — see 2.
+* **Disconnections**: the service logs every disconnection with its HCI
+  reason (`journalctl -u asha-auto | grep disconnected`). `0x08` (connection
+  timeout) means the radio link was lost; `0x13` means the device itself closed
+  the link. Compare with what happens with your phone before blaming the PC.
+* **Low RSSI**: values around −70 dBm are still fine. Turning the head lowers
+  the far ear by ~6 dB. Keep the antennas away from the monitor and cables.
+* **Do not force 1M PHY on a Nucleus 8**: it negotiates 2M; restricted to 1M it
+  stayed connected while idle but dropped the link as soon as audio started.
+
+## Known limitations and open points
+
+* During real radio fades a side loses packets: short glitches, then the
+  alignment recovers within about a second.
+* Each binaural correction on a fraction of a packet (a 3 ms remainder) inserts
+  3 ms of silence on one side; a slow drift between the two sides' rate control
+  causes one every 10–30 s. Not audible in our tests.
+* The rebuilt kernel module must be rebuilt for every kernel update.
+* The channel map for `--channels` is chosen by hand; `asha-auto` could pick the
+  cleanest channels itself by watching the controller's own map for a while.
+
+## Upstream status
+
+| Component | Issue | Where |
+|---|---|---|
+| Linux kernel | LE Flow Control Credit with identifier 0 dropped (stalls) | linux-bluetooth mailing list (to be sent) |
+| Linux kernel | CE length 0 in LE Connection Update; no way for BlueZ to request a CE length | linux-bluetooth mailing list (to be sent) |
+| BlueZ | ASHA parameters applied at stream start; a pair needs CE length / event spacing | linux-bluetooth mailing list / GitHub (to be sent) |
+| PipeWire | binaural synchronisation for ASHA pairs (`seq-sync` patch, to be rebased on master) | gitlab.freedesktop.org/pipewire (to be sent) |
+| Fedora | backport of upstream ASHA fixes to the 1.6.x package | Fedora Bugzilla, component `pipewire` (to be sent) |
+
+## Reporting results
+
+Please open an issue with:
+
+* device make/model (left and right), one or two devices;
+* Bluetooth adapter (`lsusb`/`lspci`) and the output of `asha-check.py`;
+* distribution, kernel, BlueZ and PipeWire versions, and which patches you use;
+* a few lines of `sudo python3 asha-auto.py --no-apply` while playing audio;
+* what you hear (clean / distorted / one side missing / left-right out of sync).
+
+## Files
+
+| File | Purpose |
+|---|---|
+| `asha-check.py` | adapter suitability check (run first) |
+| `asha-auto.py` | monitor + automatic radio parameters (service and diagnostics) |
+| `asha-auto.service` | systemd unit |
+| `asha-param.sh` | manual change of connection parameters / PHY |
+| `tools/` | diagnostics, see [Tools](#tools) |
+| `patches/pipewire-1.6.12-asha-backport.patch` | upstream ASHA fixes backported to 1.6.12 |
+| `patches/pipewire-1.6.12-asha-seq-sync.patch` | left/right synchronisation for binaural pairs |
+| `patches/linux-7.3-l2cap-le-credits-ident0.patch` | accept LE credits with identifier 0 |
+| `patches/linux-7.3-le-conn-update-ce-len.patch` | `bluetooth.le_conn_ce_len` module parameter |
+
+## License
+
+The scripts and the service file are released under the GNU General Public
+License v2.0 or later (see `LICENSE`). The PipeWire patches are offered under
+PipeWire's own license (MIT) and the kernel patches under the kernel's license
+(GPL-2.0), so that they can be merged upstream.
+
+## References
+
+* ASHA specification: <https://source.android.com/docs/core/connect/bluetooth/asha>
+* Bluetooth Core Specification: HCI LE Connection Update (CE Length),
+  LE Set Host Channel Classification, L2CAP LE Flow Control Credit

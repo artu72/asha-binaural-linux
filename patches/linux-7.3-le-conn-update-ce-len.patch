@@ -1,0 +1,57 @@
+--- a/net/bluetooth/hci_conn.c
++++ b/net/bluetooth/hci_conn.c
+@@ -501,6 +501,9 @@
+ 	return hci_setup_sync_conn(conn, handle);
+ }
+ 
++/* CE length for LE Connection Update, see hci_sync.c */
++extern unsigned short hci_le_conn_ce_len;
++
+ struct le_conn_update_data {
+ 	struct hci_conn *conn;
+ 	u16	min;
+@@ -536,8 +539,8 @@
+ 	cp.conn_interval_max	= cpu_to_le16(d->max);
+ 	cp.conn_latency		= cpu_to_le16(d->latency);
+ 	cp.supervision_timeout	= cpu_to_le16(d->to_multiplier);
+-	cp.min_ce_len		= cpu_to_le16(0x0000);
+-	cp.max_ce_len		= cpu_to_le16(0x0000);
++	cp.min_ce_len		= cpu_to_le16(READ_ONCE(hci_le_conn_ce_len));
++	cp.max_ce_len		= cp.min_ce_len;
+ 	timeout			= conn->conn_timeout;
+ 
+ 	hci_dev_unlock(hdev);
+--- a/net/bluetooth/hci_sync.c
++++ b/net/bluetooth/hci_sync.c
+@@ -7622,6 +7622,20 @@
+ 	}
+ }
+ 
++/* Connection event length requested in LE Connection Update, in units of
++ * 0.625 ms (0 = no preference, the default). With several links at the same
++ * connection interval, e.g. the two devices of a binaural ASHA pair at 20 ms,
++ * a zero CE length lets the controller schedule the links' connection events
++ * on top of each other, and then it serves one of them only every other event.
++ * A CE length that covers one packet exchange (e.g. 6 = 3.75 ms for ASHA) makes
++ * it keep them apart. Used by hci_le_conn_update_sync() (mgmt) and by
++ * le_conn_update_sync() in hci_conn.c (L2CAP parameter requests).
++ */
++unsigned short hci_le_conn_ce_len;
++module_param_named(le_conn_ce_len, hci_le_conn_ce_len, ushort, 0644);
++MODULE_PARM_DESC(le_conn_ce_len,
++		 "CE length in LE Connection Update, 0.625 ms units (0 = none)");
++
+ int hci_le_conn_update_sync(struct hci_dev *hdev, struct hci_conn *conn,
+ 			    struct hci_conn_params *params)
+ {
+@@ -7633,8 +7647,8 @@
+ 	cp.conn_interval_max	= cpu_to_le16(params->conn_max_interval);
+ 	cp.conn_latency		= cpu_to_le16(params->conn_latency);
+ 	cp.supervision_timeout	= cpu_to_le16(params->supervision_timeout);
+-	cp.min_ce_len		= cpu_to_le16(0x0000);
+-	cp.max_ce_len		= cpu_to_le16(0x0000);
++	cp.min_ce_len		= cpu_to_le16(READ_ONCE(hci_le_conn_ce_len));
++	cp.max_ce_len		= cp.min_ce_len;
+ 
+ 	return __hci_cmd_sync_status(hdev, HCI_OP_LE_CONN_UPDATE,
+ 				     sizeof(cp), &cp, HCI_CMD_TIMEOUT);
