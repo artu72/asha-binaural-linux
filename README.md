@@ -20,6 +20,13 @@ make binaural streaming work.
 > from other devices and adapters are very welcome — see
 > [Reporting results](#reporting-results).
 
+> **Testers wanted.** If you use a hearing device that supports direct
+> streaming from Android (ASHA) and are comfortable with the Linux command line,
+> your results would help get these fixes upstream, especially with devices and
+> adapters other than ours: two Nucleus 8, Kanso 2, other brands, a single device,
+> other Bluetooth adapters. Start with `asha-check.py` (below), then see
+> [Reporting results](#reporting-results).
+
 > **Safety:** everything here runs on the PC side only (kernel, BlueZ settings,
 > PipeWire). The hearing devices are never modified: they receive audio exactly
 > as they would from an Android phone, over standard Bluetooth Low Energy and
@@ -63,7 +70,7 @@ able to carry that over LE.
 
 | Adapter | Result |
 |---|---|
-| TP-Link UB500 (Realtek RTL8761BU, 27-byte LE ACL buffer) | **Unusable**: each packet is split into 7 fragments; too slow, no audio or noise only |
+| TP-Link UB500 (Realtek RTL8761BU, 27-byte LE ACL buffer) | **Unusable** with current kernels: each packet is split into 7 fragments; too slow, no audio or noise only. A pending kernel patch by Kyle Pepper ([patchwork 14926241](https://patchwork.kernel.org/project/bluetooth/patch/5a7311d6f4cc94931fd753e5fe0d54a2a65f631a.1793315289.git.cochcoder@proton.me/)) raises its LE MTU to 251; reported working with one device, binaural test pending |
 | Intel AX210 (LE ACL MTU 251) | **Works** |
 | Intel Wireless-AC 9560 (older notebook) | **Unreliable**: drops the link when connection parameters are updated while the device uses peripheral latency |
 
@@ -441,10 +448,10 @@ and `journalctl --user -u wireplumber` for the corrections.
 
 | Component | Issue | Where |
 |---|---|---|
-| Linux kernel | LE Flow Control Credit with identifier 0 dropped (stalls) | linux-bluetooth mailing list (to be sent) |
-| Linux kernel | CE length 0 in LE Connection Update; no way for BlueZ to request a CE length | linux-bluetooth mailing list (to be sent) |
-| BlueZ | ASHA parameters applied at stream start; a pair needs CE length / event spacing | linux-bluetooth mailing list / GitHub (to be sent) |
-| PipeWire | binaural synchronisation for ASHA pairs (`seq-sync` patch, to be rebased on master) | gitlab.freedesktop.org/pipewire (to be sent) |
+| Linux kernel | LE Flow Control Credit with identifier 0 dropped (stalls) | [PATCH v2](https://lore.kernel.org/linux-bluetooth/20261208-l2cap-le-credits-ident0-v2-1-780a8b035007@gmail.com/) on linux-bluetooth (8 Dec 2026), under review |
+| Linux kernel | CE length 0 in LE Connection Update; no way for BlueZ to request a CE length | [PATCH RFC](https://lore.kernel.org/linux-bluetooth/20261208-le-conn-ce-len-v1-1-33e3cf037ced@gmail.com/) on linux-bluetooth (8 Dec 2026): a default CE length settable through mgmt |
+| BlueZ | ASHA parameters applied at stream start; a pair needs CE length / event spacing | to be sent (depends on the kernel RFC) |
+| PipeWire | binaural start and left/right drift on current master (which replaced our `seq-sync` approach with position-based sequence numbers) | issue [#5644](https://gitlab.freedesktop.org/pipewire/pipewire/-/issues/5644), merge request [!3234](https://gitlab.freedesktop.org/pipewire/pipewire/-/merge_requests/3234) (draft) |
 | Fedora | backport of upstream ASHA fixes to the 1.6.x package | Fedora Bugzilla, component `pipewire` (to be sent) |
 
 ## Reporting results
