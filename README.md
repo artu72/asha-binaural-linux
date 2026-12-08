@@ -126,7 +126,9 @@ and 8063/8063 in a 5-minute test), and there are no stalls.
 
 `patches/linux-7.3-l2cap-le-credits-ident0.patch` accepts identifier 0 for
 *LE Flow Control Credit* only, which has no response and does not need the
-identifier.
+identifier. It has been applied upstream to bluetooth-next
+([ebfbab77a6c2](https://git.kernel.org/bluetooth/bluetooth-next/c/ebfbab77a6c2));
+the file in this repository is the same change rebased on Linux 7.3.
 
 ### 3. Overlapping connection events (two devices)
 
@@ -448,7 +450,7 @@ and `journalctl --user -u wireplumber` for the corrections.
 
 | Component | Issue | Where |
 |---|---|---|
-| Linux kernel | LE Flow Control Credit with identifier 0 dropped (stalls) | [PATCH v2](https://lore.kernel.org/linux-bluetooth/20261208-l2cap-le-credits-ident0-v2-1-780a8b035007@gmail.com/) on linux-bluetooth (8 Dec 2026), under review |
+| Linux kernel | LE Flow Control Credit with identifier 0 dropped (stalls) | **applied** to bluetooth-next on 8 Dec 2026 as [ebfbab77a6c2](https://git.kernel.org/bluetooth/bluetooth-next/c/ebfbab77a6c2) ([PATCH v2](https://lore.kernel.org/linux-bluetooth/20261208-l2cap-le-credits-ident0-v2-1-780a8b035007@gmail.com/)); expected in a future mainline release, until then rebuild the module |
 | Linux kernel | CE length 0 in LE Connection Update; no way for BlueZ to request a CE length | [PATCH RFC](https://lore.kernel.org/linux-bluetooth/20261208-le-conn-ce-len-v1-1-33e3cf037ced@gmail.com/) on linux-bluetooth (8 Dec 2026): a default CE length settable through mgmt |
 | BlueZ | ASHA parameters applied at stream start; a pair needs CE length / event spacing | to be sent (depends on the kernel RFC) |
 | PipeWire | binaural start and left/right drift on current master (which replaced our `seq-sync` approach with position-based sequence numbers) | issue [#5644](https://gitlab.freedesktop.org/pipewire/pipewire/-/issues/5644), merge request [!3234](https://gitlab.freedesktop.org/pipewire/pipewire/-/merge_requests/3234) (draft) |

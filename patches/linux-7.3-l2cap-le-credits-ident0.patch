@@ -1,18 +1,35 @@
+Bluetooth: L2CAP: Accept LE Flow Control Credit with identifier 0
+
+Upstream: bluetooth-next commit ebfbab77a6c2 (applied 8 Dec 2026)
+https://git.kernel.org/bluetooth/bluetooth-next/c/ebfbab77a6c2
+
+Rebased on Linux 7.3.8 (net/bluetooth is not modified by Fedora).
+
 --- a/net/bluetooth/l2cap_core.c
 +++ b/net/bluetooth/l2cap_core.c
-@@ -5855,7 +5855,14 @@
+@@ -5860,7 +5860,13 @@
  
  	BT_DBG("code 0x%2.2x len %d id 0x%2.2x", cmd->code, len, cmd->ident);
  
 -	if (len != skb->len || !cmd->ident) {
-+	/* Identifier 0x00 is invalid, but some devices (e.g. Cochlear Nucleus
-+	 * 7/8 sound processors streaming over ASHA) use it when their
-+	 * identifier counter wraps. LE Flow Control Credit has no response,
-+	 * so the identifier is not needed to process it; dropping it loses
-+	 * the credits and eventually stalls the channel.
++	/* Identifier 0x00 is invalid, but some devices let their identifier
++	 * counter wrap to it. LE Flow Control Credit has no response, so the
++	 * identifier is not needed to process it, and dropping the packet
++	 * loses the credits, which eventually stalls the channel.
 +	 */
 +	if (len != skb->len ||
 +	    (!cmd->ident && cmd->code != L2CAP_LE_CREDITS)) {
  		BT_DBG("corrupted command");
  		goto drop;
  	}
+@@ -5871,6 +5877,10 @@
+ 
+ 		BT_ERR("Wrong link type (%d)", err);
+ 
++		/* A reject must echo the identifier, and 0 is not a valid one */
++		if (!cmd->ident)
++			goto drop;
++
+ 		rej.reason = cpu_to_le16(L2CAP_REJ_NOT_UNDERSTOOD);
+ 		l2cap_send_cmd(conn, cmd->ident, L2CAP_COMMAND_REJ,
+ 			       sizeof(rej), &rej);
