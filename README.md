@@ -403,7 +403,7 @@ Other options: `--ce 0` (comparison test without the CE length),
 | `tools/asha-snoop.py` | offline analysis of a btmon capture: parameter updates with CE length, PHY updates, disconnections, per-second TX/completions/credits and sequence numbers |
 | `tools/asha-lrsync.py` | measures the real left/right audio offset in a capture: decodes the G.722 audio of both sides (ffmpeg) and cross-correlates packets with the same sequence number |
 | `tools/asha-l2cap-trace.bt` | bpftrace: suspend/resume of the ASHA L2CAP channels with their credits, and `EAGAIN` with the socket state (needs BTF in `bluetooth.ko`) |
-| `tools/bt-module.sh` | install/sign, reload, status and rollback of a rebuilt `bluetooth.ko` |
+| `tools/bt-module.sh` | install/sign, reload, status and rollback of a rebuilt `bluetooth.ko` (or `btusb.ko`, e.g. to test a driver patch) |
 | `asha-param.sh` | changes the parameters (or PHY) of one link by hand, e.g. `sudo ./asha-param.sh conn 2048 20 10 1000 3.75` |
 
 A test session that worked well for us: `sudo btmon -w test.btsnoop`, the

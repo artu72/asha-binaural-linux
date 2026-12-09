@@ -2,15 +2,17 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (C) 2026 the asha-binaural-linux contributors
 #
-# bt-module.sh - install a locally patched bluetooth.ko on a Secure Boot system,
-# signed with a key already enrolled in MOK (by default the akmods key), reload
-# the Bluetooth stack, or roll back to the distribution module.
+# bt-module.sh - install a locally patched bluetooth.ko or btusb.ko on a Secure
+# Boot system, signed with a key already enrolled in MOK (by default the akmods
+# key), reload the Bluetooth stack, or roll back to the distribution module.
 #
 # Usage (as root):
-#   bt-module.sh install <bluetooth.ko>   sign a copy and install it in updates/
+#   bt-module.sh install <module.ko>      sign a copy and install it in updates/
+#                                         (bluetooth.ko or btusb.ko)
 #   bt-module.sh reload                   unload and reload the Bluetooth modules
-#   bt-module.sh status                   which bluetooth.ko is installed / loaded
-#   bt-module.sh rollback                 remove the patched module, back to the distro one
+#   bt-module.sh status                   which bluetooth/btusb modules are installed / loaded
+#   bt-module.sh rollback [module]        remove the patched module (default: bluetooth),
+#                                         back to the distro one
 #
 # Environment: SIGN_KEY, SIGN_CERT (default: akmods key pair), KVER (default: uname -r).
 set -euo pipefail
@@ -19,7 +21,7 @@ KVER=${KVER:-$(uname -r)}
 SIGN_KEY=${SIGN_KEY:-/etc/pki/akmods/private/private_key.priv}
 SIGN_CERT=${SIGN_CERT:-/etc/pki/akmods/certs/public_key.der}
 SIGN_FILE=/usr/src/kernels/$KVER/scripts/sign-file
-DEST=/lib/modules/$KVER/updates/bluetooth.ko
+MODULES="bluetooth btusb"
 # Modules that depend on bluetooth.ko and must go away before it can be unloaded.
 DEPENDENTS="btusb btintel btrtl btbcm btmtk rfcomm bnep hidp bluetooth_6lowpan"
 
@@ -28,20 +30,25 @@ die() { echo "error: $*" >&2; exit 1; }
 
 status() {
 	echo "kernel:            $KVER"
-	echo "module for modprobe: $(modinfo -k "$KVER" -n bluetooth)"
-	echo "  signer:          $(modinfo -k "$KVER" -F signer bluetooth)"
-	echo "  srcversion:      $(modinfo -k "$KVER" -F srcversion bluetooth)"
-	if [ -r /sys/module/bluetooth/srcversion ]; then
-		echo "loaded srcversion: $(cat /sys/module/bluetooth/srcversion)"
-	else
-		echo "loaded:            no"
-	fi
+	for m in $MODULES; do
+		echo "$m: $(modinfo -k "$KVER" -n "$m")"
+		echo "  signer:          $(modinfo -k "$KVER" -F signer "$m")"
+		echo "  srcversion:      $(modinfo -k "$KVER" -F srcversion "$m")"
+		if [ -r "/sys/module/$m/srcversion" ]; then
+			echo "  loaded:          $(cat "/sys/module/$m/srcversion")"
+		else
+			echo "  loaded:          no"
+		fi
+	done
 }
 
 case "${1:-}" in
 install)
 	src=${2:-}
-	[ -f "$src" ] || die "usage: $0 install <bluetooth.ko>"
+	[ -f "$src" ] || die "usage: $0 install <bluetooth.ko|btusb.ko>"
+	name=$(basename "$src" .ko)
+	case " $MODULES " in *" $name "*) ;; *) die "$src: only $MODULES are supported" ;; esac
+	DEST=/lib/modules/$KVER/updates/$name.ko
 	[ -x "$SIGN_FILE" ] || die "$SIGN_FILE missing (kernel-devel-$KVER installed?)"
 	[ -r "$SIGN_KEY" ] && [ -r "$SIGN_CERT" ] || die "signing key/cert not readable: $SIGN_KEY $SIGN_CERT"
 	[ "$(modinfo -F vermagic "$src" | awk '{print $1}')" = "$KVER" ] || die "$src was not built for $KVER"
@@ -59,8 +66,8 @@ install)
 	echo "== signer: $(modinfo -F signer "$tmp")"
 	install -D -m 0644 "$tmp" "$DEST"
 	depmod -a "$KVER"
-	if lsinitrd "/boot/initramfs-$KVER.img" 2>/dev/null | grep -q "/bluetooth.ko"; then
-		echo "warning: bluetooth.ko is in the initramfs; run 'dracut -f --kver $KVER' or the old module may load at boot"
+	if lsinitrd "/boot/initramfs-$KVER.img" 2>/dev/null | grep -q "/$name.ko"; then
+		echo "warning: $name.ko is in the initramfs; run 'dracut -f --kver $KVER' or the old module may load at boot"
 	fi
 	status
 	echo "== installed. Now: $0 reload (or reboot)"
@@ -89,13 +96,15 @@ status)
 	status
 	;;
 rollback)
-	rm -f "$DEST"
+	name=${2:-bluetooth}
+	case " $MODULES " in *" $name "*) ;; *) die "rollback: only $MODULES are supported" ;; esac
+	rm -f "/lib/modules/$KVER/updates/$name.ko"
 	depmod -a "$KVER"
 	status
 	echo "== removed. Now: $0 reload (or reboot)"
 	;;
 *)
-	sed -n '5,16p' "$0" | sed 's/^# \{0,1\}//'
+	sed -n '5,17p' "$0" | sed 's/^# \{0,1\}//'
 	exit 1
 	;;
 esac
