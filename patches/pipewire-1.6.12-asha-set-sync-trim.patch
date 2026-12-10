@@ -1,0 +1,228 @@
+From 6051919f52fff19b24f784310dcdb8d8e6579180 Mon Sep 17 00:00:00 2001
+From: Andrea Mastellone <1271957-artu72@users.noreply.gitlab.freedesktop.org>
+Date: Mon, 7 Dec 2026 21:40:39 +0100
+Subject: [PATCH] bluez5: ASHA: trim the residual L/R label offset of a set
+
+With one rate correction per set, the offset between the audio the two
+sides send with the same seqnum only changes when one side loses source
+frames that the other one keeps. Measure it directly: both sides see the
+same graph cycle, so the difference of their labels for the next input
+frame, source_start - source_origin + input_samples, is that offset.
+
+The side that processes second in a cycle low-pass filters the
+difference (about 1 s) and, outside a 0.5 ms deadband, sets a small
+differential resampler trim (offset / 5 s, at most 500 ppm), split
+between the two sides, or all on the follower if the other side drives
+the graph. The trim is applied to the resampler only, not to the send
+timer, so it moves the labels without changing the pacing, and it never
+inserts or drops audio. Offsets above 4 packets are left alone.
+
+In two 4-minute test runs the offset stayed inside the deadband, so the
+trim never engaged; this is a safety net for asymmetric losses and can
+be dropped if the shared rate correction is considered enough.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ spa/plugins/bluez5/media-sink.c | 133 +++++++++++++++++++++++++++++++-
+ 1 file changed, 132 insertions(+), 1 deletion(-)
+
+diff --git a/spa/plugins/bluez5/media-sink.c b/spa/plugins/bluez5/media-sink.c
+index 69e113c..296bc97 100644
+--- a/spa/plugins/bluez5/media-sink.c
++++ b/spa/plugins/bluez5/media-sink.c
+@@ -5,6 +5,7 @@
+ #include <unistd.h>
+ #include <stddef.h>
+ #include <stdio.h>
++#include <math.h>
+ #include <arpa/inet.h>
+ #include <sys/ioctl.h>
+ 
+@@ -122,6 +123,17 @@ struct port {
+ #define ASHA_MAX_IN_FLIGHT      3
+ /* Age after which the other side's completion feedback is not combined. */
+ #define ASHA_FEEDBACK_FRESH     (3 * SPA_NSEC_PER_SEC)
++/*
++ * With one rate correction per set, the label offset between the two sides
++ * only changes when one side loses source frames that the other one keeps.
++ * A small differential resampler trim brings it back to zero.
++ */
++#define ASHA_SYNC_ALPHA         0.02    /* per graph cycle, about 1 s */
++#define ASHA_SYNC_DEADBAND      8.0     /* frames, 0.5 ms at 16 kHz */
++#define ASHA_SYNC_TAU           5.0     /* s, time constant of the trim */
++#define ASHA_SYNC_TRIM_MAX      0.0005
++#define ASHA_SYNC_MAX_PACKETS   4       /* larger offsets are not trimmed */
++#define ASHA_SYNC_LOG_INTERVAL  (10 * SPA_NSEC_PER_SEC)
+ 
+ struct spa_bt_asha {
+ 	struct {
+@@ -134,6 +146,15 @@ struct spa_bt_asha {
+ 		double value;
+ 		uint64_t value_time;
+ 	} feedback;
++	struct {
++		int64_t head;           /* label of the next input frame */
++		uint64_t graph_pos;     /* graph cycle the head refers to */
++		bool valid;
++		bool init;
++		double offset;          /* filtered label offset to the peer, frames */
++		double trim;            /* differential resampler trim */
++		uint64_t log_time;
++	} sync;
+ 	struct spa_source flush_source;
+ 	struct spa_source timer_source;
+ 	int timerfd;
+@@ -461,6 +482,9 @@ static int set_asha_timer(struct impl *this, struct impl *other)
+ 			int64_t samples;
+ 			this->asha->source_origin = other->asha->source_origin;
+ 			this->asha->source_epoch_valid = other->asha->source_epoch_valid;
++			/* Our sync head of this cycle was taken against our own
++			 * origin; do not let the peer compare it with its own. */
++			this->asha->sync.valid = false;
+ 			/* Start with the seqnum of our position on the shared timeline
+ 			 * instead of waiting for it to wrap to 0, which left this side
+ 			 * silent for up to 256 packets (5.12 s). Devices accept a
+@@ -842,7 +866,13 @@ static int setup_matching(struct impl *this)
+ 		port->ratectl.corr = 1.0;
+ 
+ 	if (port->rate_match) {
+-		port->rate_match->rate = 1 / port->ratectl.corr;
++		double corr = port->ratectl.corr;
++
++		/* The trim only moves this side's labels relative to the other
++		 * side; it does not change the ASHA send pacing. */
++		if (this->asha && this->codec && this->codec->kind == MEDIA_CODEC_ASHA)
++			corr *= 1 + this->asha->sync.trim;
++		port->rate_match->rate = 1 / corr;
+ 
+ 		/* We rate match in the system clock domain. If driver ticks at a
+ 		 * different rate, we as follower must compensate.
+@@ -1967,6 +1997,7 @@ static int do_start_transport(struct spa_loop *loop, bool async, uint32_t seq,
+ 		asha->source_epoch_valid = false;
+ 		asha->joined = false;
+ 		asha->first_packet_pending = true;
++		spa_zero(asha->sync);
+ 		asha_reset_rate(this);
+ 		asha->backlog = 0;
+ 		asha->blocked = false;
+@@ -2802,6 +2833,99 @@ static int impl_node_port_reuse_buffer(void *object, uint32_t port_id, uint32_t
+ 	return -ENOTSUP;
+ }
+ 
++/*
++ * Called for each queued graph buffer. Both sides receive the same graph
++ * cycle, so the difference of their labels for the next input frame is the
++ * offset between the audio they send with the same seqnum. The side that
++ * processes second in a cycle measures it and sets a small differential
++ * resampler trim on both sides to bring it to zero. A side that drives the
++ * graph does not resample against it, so the other side takes the whole trim.
++ */
++static void asha_sync_update(struct impl *this, uint64_t graph_pos)
++{
++	struct spa_bt_asha *asha = this->asha, *pa;
++	struct impl *peer = asha_active_peer(this);
++	uint32_t rate = this->port.current_format.info.raw.rate;
++	uint32_t packet = this->port.frame_size ? this->block_size / this->port.frame_size : 0;
++	double d, delta;
++	struct timespec ts;
++	uint64_t now;
++
++	asha->sync.head = asha->source_start - asha->source_origin + (int64_t)asha->input_samples;
++	asha->sync.graph_pos = graph_pos;
++	asha->sync.valid = true;
++
++	if (peer == NULL) {
++		asha->sync.trim = 0;
++		asha->sync.init = false;
++		return;
++	}
++	pa = peer->asha;
++	if (pa->sync.valid && pa->sync.graph_pos != graph_pos)
++		return;         /* the peer has not processed this cycle yet */
++	if (!pa->sync.valid || !pa->source_epoch_valid ||
++			pa->source_clock != asha->source_clock ||
++			pa->source_origin != asha->source_origin) {
++		asha->sync.trim = pa->sync.trim = 0;
++		asha->sync.init = pa->sync.init = false;
++		return;
++	}
++
++	spa_system_clock_gettime(this->data_system, CLOCK_MONOTONIC, &ts);
++	now = SPA_TIMESPEC_TO_NSEC(&ts);
++
++	d = (double)(asha->sync.head - pa->sync.head);
++	if (fabs(d) > ASHA_SYNC_MAX_PACKETS * packet) {
++		if (now - asha->sync.log_time >= ASHA_SYNC_LOG_INTERVAL) {
++			asha->sync.log_time = now;
++			spa_log_info(this->log, "%p: ASHA set sync %s: label offset %+.0f frames "
++					"out of range; not correcting", this,
++					this->transport->device->address, d);
++		}
++		return;
++	}
++	if (!asha->sync.init)
++		asha->sync.offset = d;
++	else
++		asha->sync.offset += (d - asha->sync.offset) * ASHA_SYNC_ALPHA;
++	asha->sync.init = true;
++	pa->sync.offset = -asha->sync.offset;
++	pa->sync.init = true;
++
++	/* delta > 0: our labels are ahead, so we must produce fewer frames per
++	 * graph cycle than the peer (rate_match->rate = 1 / (corr * (1 + trim))). */
++	if (fabs(asha->sync.offset) < ASHA_SYNC_DEADBAND || rate == 0)
++		delta = 0;
++	else
++		delta = SPA_CLAMP(asha->sync.offset / (rate * ASHA_SYNC_TAU),
++				-ASHA_SYNC_TRIM_MAX, ASHA_SYNC_TRIM_MAX);
++	if (this->following && peer->following) {
++		asha->sync.trim = delta / 2;
++		pa->sync.trim = -delta / 2;
++	} else if (this->following) {
++		asha->sync.trim = delta;
++		pa->sync.trim = 0;
++	} else if (peer->following) {
++		asha->sync.trim = 0;
++		pa->sync.trim = -delta;
++	} else {
++		asha->sync.trim = pa->sync.trim = 0;
++	}
++	setup_matching(peer);
++
++	if (now - asha->sync.log_time >= ASHA_SYNC_LOG_INTERVAL &&
++			now - pa->sync.log_time >= ASHA_SYNC_LOG_INTERVAL) {
++		asha->sync.log_time = now;
++		spa_log_debug(this->log, "%p: ASHA set sync %s: label offset %+.2f ms (now %+.0f frames), "
++				"trim %+.0f/%+.0f ppm, rate %+.1f/%+.1f ppm, following %d/%d",
++				this, this->transport->device->address,
++				rate ? asha->sync.offset * 1000.0 / rate : 0.0, d,
++				asha->sync.trim * 1e6, pa->sync.trim * 1e6,
++				(this->port.ratectl.corr - 1) * 1e6, (peer->port.ratectl.corr - 1) * 1e6,
++				this->following, peer->following);
++	}
++}
++
+ static bool asha_queue_buffer(struct impl *this, struct buffer *buffer, uint32_t frames)
+ {
+ 	struct spa_bt_asha *asha = this->asha;
+@@ -2848,10 +2972,17 @@ static bool asha_queue_buffer(struct impl *this, struct buffer *buffer, uint32_t
+ 	buffer->asha_samples = asha->input_samples;
+ 	buffer->asha_positioned = true;
+ 	asha->input_samples += frames;
++	if (positioned && asha->source_epoch_valid)
++		asha_sync_update(this, clock->position);
++	else {
++		asha->sync.valid = false;
++		asha->sync.trim = 0;
++	}
+ 	return true;
+ 
+ recover:
+ 	asha->source_epoch_valid = false;
++	asha->sync.valid = false;
+ 	asha->flush_pending = false;
+ 	spa_log_debug(this->log, "%p: ASHA graph clock changed; requesting transport recovery", this);
+ 	asha_signal_stall(this);
+-- 
+2.56.1
+

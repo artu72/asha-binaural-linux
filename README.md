@@ -12,7 +12,7 @@ well once a few PipeWire fixes are in place. With **two** devices (left + right)
 it did not work in practice: one side received only half of the audio packets,
 a side could stall for good, and even when both sides received everything, left
 and right drifted out of sync. This repository documents why, and provides the
-fixes (two kernel patches, two PipeWire patches) and a small helper service that
+fixes (two kernel patches, three PipeWire patches) and a small helper service that
 make binaural streaming work.
 
 > **Status: experimental.** Tested on one setup (see below), by a bilateral
@@ -40,16 +40,16 @@ make binaural streaming work.
 | Component | Version / model |
 |---|---|
 | Devices | Cochlear Nucleus 7 (left) + Cochlear Nucleus 8 (right), same HiSyncId |
-| OS | Fedora 45, kernel 7.3.7, Secure Boot enabled |
+| OS | Fedora 45, kernel 7.3.8, Secure Boot enabled |
 | Kernel Bluetooth | `bluetooth.ko` rebuilt with the two patches in `patches/` (signed for Secure Boot) |
 | BlueZ | 5.88 (Fedora package, unmodified), `Experimental = true` |
-| PipeWire | 1.6.12 + the two patches in `patches/` |
+| PipeWire | 1.6.12 + the three patches in `patches/` (backport, ASHA code of master, MR !3234) |
 | Bluetooth adapter | Intel AX210 (PCIe/M.2, USB `8087:0032`) |
 
-Result: both sides at the full 50 packets/s, no stalls, left/right audio offset
-within ±3 ms (measured on the captured audio with `tools/asha-lrsync.py`), quick
-recovery after the radio fades caused by turning the head. What remains are
-short glitches during real radio fades.
+Result: both sides at the full 50 packets/s, no stalls, both sides start
+together, left/right audio offset within ±0.5 ms (measured on the captured audio
+with `tools/asha-lrsync.py`), quick recovery after the radio fades caused by
+turning the head. What remains are short glitches during real radio fades.
 
 ## Which devices use ASHA?
 
@@ -166,34 +166,51 @@ Two ways to get there:
 
 The two devices of a pair play left and right in sync using the ASHA sequence
 number: packets with the same sequence number must carry the same audio on both
-sides, and the audio must reach both devices at the same time. In our listening
-tests a difference of 3 packets (60 ms) was already heard as out of sync.
+sides. In our listening tests an offset of 3 packets (60 ms) was clearly out of
+sync, and an offset of 5–7 ms was sometimes heard as a slight echo.
 
-`patches/pipewire-1.6.12-asha-seq-sync.patch` (applies on top of the backport):
+PipeWire master now derives the sequence number of each packet from the
+position of its audio in the graph (by cochcoder,
+[MR !3213](https://gitlab.freedesktop.org/pipewire/pipewire/-/merge_requests/3213)):
+both sides give the same audio the same number by construction.
+`patches/pipewire-1.6.12-asha-upstream-ae08e4b.patch` brings the ASHA code of
+master (up to commit ae08e4b) to 1.6.12, on top of the backport.
 
-* skips the sequence number of an expired, dropped packet, so that the
-  numbering keeps matching the audio position;
-* compares the two sides by the *head*, the sequence number that the newest
-  audio received from the graph will get (`(tx_seq + staged) × 320 + queued
-  frames`): both sides get the same audio at the same time, so equal heads mean
-  equal labels. If a side lost audio (e.g. a port buffer was dropped), it is
-  renumbered forward, aligned to the frame (silence is padded or frames are
-  dropped for the remainder);
-* compares how much audio each side has not delivered yet (queued in PipeWire
-  plus sent but not yet completed by the controller): a side with more is
-  played later by its device. After a radio fade the excess is dropped (oldest
-  first, advancing the sequence number with it). A difference of up to one
-  packet is tolerated: it is the phase of the two links' connection events in
-  the 20 ms slot, not a delay;
-* bounds the audio queued per side to 6 packets (120 ms): while a packet is held
-  (no credits) the sink stops consuming its input, and without a bound the
-  converter in front of it dropped the *newest* graph cycles, leaving holes that
-  had to be filled with silence. Above the bound the oldest packets are dropped
-  instead.
+With a Nucleus 7 + Nucleus 8 pair, master still had two problems. Both are fixed
+by `patches/pipewire-1.6.12-asha-set-sync.patch`, which contains the two commits of
+[MR !3234](https://gitlab.freedesktop.org/pipewire/pipewire/-/merge_requests/3234):
 
-Corrections are logged at warning level (`journalctl --user -u wireplumber`):
-"labels audio N packets … behind", "N packets more queued than the other side",
-"queue over 6 packets", "staged packet expired".
+* **Start:** when the two transports start in different graph cycles, the
+  side that joins second waited until the position reached a multiple of 256
+  packets, so that its first packet carried sequence number 0. One ear stayed
+  silent for up to 5.12 s at a stream start (5 of 8 starts in our tests). Now
+  the joining side starts at once, with the sequence number of the current
+  position (Nucleus 7 and 8 accept a first sequence number other than 0).
+* **Drift:** each side corrected its rate from the completion timing of its
+  own link, and the sequence number counts the output of that side's
+  resampler. So the two sides' labels drifted apart, up to +14 ms in 3 minutes,
+  heard as echo. Now the two sides share one rate correction.
+
+In a blind A/B test against master (four 4-minute runs, Nucleus 7 + 8, AX210),
+both sides always started together with the MR. With master the second side
+was 5.1 s late in 3 of 4 starts. The left/right offset stayed within ±0.4 ms
+with the MR; with master it drifted to about 5 ms.
+
+`patches/pipewire-1.6.12-asha-set-sync-trim.patch` (optional, a third commit
+that is not in the MR) also trims a remaining offset by adjusting the two
+resamplers. In all our tests the shared rate correction kept the offset below
+0.5 ms and the trim never engaged.
+
+`patches/legacy/pipewire-1.6.12-asha-seq-sync-v10.patch` is our earlier
+approach, for the 1.6.12 backport alone: it compared and renumbered the two
+sides' sequence numbers, padding or dropping audio. It worked (±3 ms), but the
+approach above replaces it.
+
+In `journalctl --user -u wireplumber`, "ASHA staged packet expired" means a
+packet was dropped after a radio fade. With
+`WIREPLUMBER_DEBUG=spa.bluez5.sink.media:3` (info) the log also shows
+"ASHA … joined the running set at seqnum N". Avoid debug level 4 during tests:
+it logs so much that it changes the timing.
 
 ### 5. Helper service: `asha-auto`
 
@@ -246,11 +263,13 @@ sudo dnf install rpm-build rpmdevtools dnf-plugins-core
 rpmdev-setuptree
 cd ~/rpmbuild/SRPMS && dnf download --source pipewire
 rpm -i pipewire-1.6.12-*.src.rpm
-cp patches/pipewire-1.6.12-asha-*.patch ~/rpmbuild/SOURCES/
+cp patches/pipewire-1.6.12-asha-backport.patch \
+   patches/pipewire-1.6.12-asha-upstream-ae08e4b.patch \
+   patches/pipewire-1.6.12-asha-set-sync.patch ~/rpmbuild/SOURCES/
 
 cd ~/rpmbuild/SPECS
 # add the patches after each Source0 line (the spec has two branches)
-sed -i '/^Source0:/a Patch9001:      pipewire-1.6.12-asha-backport.patch\nPatch9002:      pipewire-1.6.12-asha-seq-sync.patch' pipewire.spec
+sed -i '/^Source0:/a Patch9001:      pipewire-1.6.12-asha-backport.patch\nPatch9002:      pipewire-1.6.12-asha-upstream-ae08e4b.patch\nPatch9003:      pipewire-1.6.12-asha-set-sync.patch' pipewire.spec
 # mark the release so the packages are recognisable
 sed -i 's/^Release:\(\s*\)%{baserelease}/Release:\1%{baserelease}.99.asha/' pipewire.spec
 
@@ -264,7 +283,8 @@ systemctl --user restart pipewire pipewire-pulse wireplumber
 sudo systemctl restart bluetooth
 ```
 
-To go back to the distribution packages: `sudo dnf distro-sync 'pipewire*'`.
+The optional trim (see 4) goes in the same way, as `Patch9004:` after the
+others. To go back to the distribution packages: `sudo dnf distro-sync 'pipewire*'`.
 
 Note: a Fedora update of PipeWire replaces the patched packages; rebuild with
 the same steps (the patches may need refreshing for a newer version).
@@ -278,7 +298,7 @@ enrolled with `mokutil --import`), installs it in `/lib/modules/$(uname -r)/upda
 and reloads the Bluetooth stack.
 
 ```bash
-V=$(uname -r); V=${V%.*}                      # e.g. 7.3.7-300.fc45
+V=$(uname -r); V=${V%.*}                      # e.g. 7.3.8-300.fc45
 sudo dnf install kernel-devel-$(uname -r)
 mkdir -p ~/kernel-bt && cd ~/kernel-bt
 dnf download --source --enablerepo='fedora-source,updates-source' kernel-$V
@@ -434,14 +454,25 @@ and `journalctl --user -u wireplumber` for the corrections.
   the far ear by ~6 dB. Keep the antennas away from the monitor and cables.
 * **Do not force 1M PHY on a Nucleus 8**: it negotiates 2M; restricted to 1M it
   stayed connected while idle but dropped the link as soon as audio started.
+* **The first stream after connecting stops at once** (both sides disconnect
+  with `0x08`; with later streams it works): the Nucleus 8 is still on LE 1M
+  when the connection parameters change at stream start. Seen with a MediaTek
+  adapter and two Nucleus 8; the AX210 moves the device to 2M by itself about
+  1 s after connecting. Workaround: before playing, request 2M on each link,
+  `sudo ./asha-param.sh phy <handle> 2m` (handles from `hcitool con`).
 
 ## Known limitations and open points
 
 * During real radio fades a side loses packets: short glitches, then the
   alignment recovers within about a second.
-* Each binaural correction on a fraction of a packet (a 3 ms remainder) inserts
-  3 ms of silence on one side; a slow drift between the two sides' rate control
-  causes one every 10–30 s. Not audible in our tests.
+* BlueZ changes the connection parameters at every stream start, and BlueZ
+  master requests 2M only after the audio channel is open. Android does both
+  when the device connects. See the first-stream issue in Troubleshooting.
+* When a stream stops, BlueZ closes the audio channel before it sends STOP, and
+  the devices answer with an error (`bluetoothd`: "Failed to send
+  AudioControlPoint command: 4"). Harmless, the audio is already stopped.
+* If one side's link is lost, the whole set stops after a few seconds and
+  restarts with the next stream.
 * The rebuilt kernel module must be rebuilt for every kernel update.
 * The channel map for `--channels` is chosen by hand; `asha-auto` could pick the
   cleanest channels itself by watching the controller's own map for a while.
@@ -451,9 +482,9 @@ and `journalctl --user -u wireplumber` for the corrections.
 | Component | Issue | Where |
 |---|---|---|
 | Linux kernel | LE Flow Control Credit with identifier 0 dropped (stalls) | **applied** to bluetooth-next on 8 Dec 2026 as [ebfbab77a6c2](https://git.kernel.org/bluetooth/bluetooth-next/c/ebfbab77a6c2) ([PATCH v2](https://lore.kernel.org/linux-bluetooth/20261208-l2cap-le-credits-ident0-v2-1-780a8b035007@gmail.com/)); expected in a future mainline release, until then rebuild the module |
-| Linux kernel | CE length 0 in LE Connection Update; no way for BlueZ to request a CE length | [PATCH RFC](https://lore.kernel.org/linux-bluetooth/20261208-le-conn-ce-len-v1-1-33e3cf037ced@gmail.com/) on linux-bluetooth (8 Dec 2026): a default CE length settable through mgmt |
-| BlueZ | ASHA parameters applied at stream start; a pair needs CE length / event spacing | to be sent (depends on the kernel RFC) |
-| PipeWire | binaural start and left/right drift on current master (which replaced our `seq-sync` approach with position-based sequence numbers) | issue [#5644](https://gitlab.freedesktop.org/pipewire/pipewire/-/issues/5644), merge request [!3234](https://gitlab.freedesktop.org/pipewire/pipewire/-/merge_requests/3234) (draft) |
+| Linux kernel | CE length 0 in LE Connection Update; no way for BlueZ to request a CE length | [PATCH RFC v2](https://lore.kernel.org/linux-bluetooth/20261210-le-conn-ce-len-v2-1-a15b9d02a44d@gmail.com/) on linux-bluetooth (10 Dec 2026; [v1](https://lore.kernel.org/linux-bluetooth/20261208-le-conn-ce-len-v1-1-33e3cf037ced@gmail.com/) 8 Dec): default minimum/maximum CE length settable through mgmt |
+| BlueZ | ASHA parameters requested at stream start and, in BlueZ master, 2M only after the audio channel opens (the first stream can fail on 1M); STOP sent after closing the audio channel; a pair needs a CE length | first-stream issue reported in the [!3234](https://gitlab.freedesktop.org/pipewire/pipewire/-/merge_requests/3234) thread (10 Dec 2026); the rest to be discussed; CE length depends on the kernel RFC |
+| PipeWire | binaural start and left/right drift on current master (which replaced our `seq-sync` approach with position-based sequence numbers) | issue [#5644](https://gitlab.freedesktop.org/pipewire/pipewire/-/issues/5644), merge request [!3234](https://gitlab.freedesktop.org/pipewire/pipewire/-/merge_requests/3234) (ready for review since 10 Dec 2026) |
 | Fedora | backport of upstream ASHA fixes to the 1.6.x package | Fedora Bugzilla, component `pipewire` (to be sent) |
 
 ## Reporting results
@@ -476,7 +507,10 @@ Please open an issue with:
 | `asha-param.sh` | manual change of connection parameters / PHY |
 | `tools/` | diagnostics, see [Tools](#tools) |
 | `patches/pipewire-1.6.12-asha-backport.patch` | upstream ASHA fixes backported to 1.6.12 |
-| `patches/pipewire-1.6.12-asha-seq-sync.patch` | left/right synchronisation for binaural pairs |
+| `patches/pipewire-1.6.12-asha-upstream-ae08e4b.patch` | ASHA code of PipeWire master (ae08e4b) for 1.6.12 |
+| `patches/pipewire-1.6.12-asha-set-sync.patch` | binaural start and shared rate correction (MR !3234) |
+| `patches/pipewire-1.6.12-asha-set-sync-trim.patch` | optional: trim of the remaining left/right offset |
+| `patches/legacy/pipewire-1.6.12-asha-seq-sync-v10.patch` | earlier left/right synchronisation (superseded) |
 | `patches/linux-7.3-l2cap-le-credits-ident0.patch` | accept LE credits with identifier 0 |
 | `patches/linux-7.3-le-conn-update-ce-len.patch` | `bluetooth.le_conn_ce_len` module parameter |
 

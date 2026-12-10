@@ -1,0 +1,304 @@
+From b92319bb4d703ae052b2091ee3c9c166b638c292 Mon Sep 17 00:00:00 2001
+From: Andrea Mastellone <1271957-artu72@users.noreply.gitlab.freedesktop.org>
+Date: Mon, 7 Dec 2026 21:40:39 +0100
+Subject: [PATCH 1/2] bluez5: ASHA: start a joining side at once
+
+When the two transports of an ASHA set start in different graph cycles,
+the side that joins second drops PCM until the shared position reaches
+the next multiple of 256 packets, because its first packet had to carry
+seqnum 0. That leaves one ear silent for up to 5.12 s at every stream
+start. With a Nucleus 7 + Nucleus 8 pair this happened in 5 of 8 starts,
+always for exactly 5.140 s.
+
+The joining side already takes the peer's origin, so its position, and
+hence its seqnum, is on the same timeline as the other side's. Start it
+at that seqnum instead of waiting for the wrap. Both processors accept a
+non-zero first seqnum (seen: 1, 2, 3, 9) and play it in sync with the
+other side. The side that opens the stream still starts at seqnum 0.
+
+This removes the join_wait_zero handling, which is no longer set.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ spa/plugins/bluez5/media-sink.c | 43 ++++++++++++---------------------
+ 1 file changed, 15 insertions(+), 28 deletions(-)
+
+diff --git a/spa/plugins/bluez5/media-sink.c b/spa/plugins/bluez5/media-sink.c
+index 8c95ac2..9e4467b 100644
+--- a/spa/plugins/bluez5/media-sink.c
++++ b/spa/plugins/bluez5/media-sink.c
+@@ -149,7 +149,9 @@ struct spa_bt_asha {
+ 	uint32_t source_clock;
+ 	bool source_initialized;
+ 	bool source_epoch_valid;
+-	bool join_wait_zero;
++	/* Started after the other side: the first packet carries the seqnum of
++	 * its position on the shared source timeline, not necessarily 0. */
++	bool joined;
+ 	bool first_packet_pending;
+ 	uint64_t next_time;
+ 
+@@ -435,7 +437,11 @@ static int set_asha_timer(struct impl *this, struct impl *other)
+ 			int64_t samples;
+ 			this->asha->source_origin = other->asha->source_origin;
+ 			this->asha->source_epoch_valid = other->asha->source_epoch_valid;
+-			this->asha->join_wait_zero = this->asha->source_epoch_valid;
++			/* Start with the seqnum of our position on the shared timeline
++			 * instead of waiting for it to wrap to 0, which left this side
++			 * silent for up to 256 packets (5.12 s). Devices accept a
++			 * non-zero first seqnum and play it in sync with the other side. */
++			this->asha->joined = this->asha->source_epoch_valid;
+ 			samples = this->asha->source_start - this->asha->source_origin;
+ 			if (samples >= 0)
+ 				drop_frames(this, (packet_samples - samples % packet_samples) % packet_samples);
+@@ -1046,12 +1052,6 @@ static int flush_data(struct impl *this, uint64_t now_time)
+ 
+ 	if (this->transport->iso_io && !this->iso_pending)
+ 		return 0;
+-	if (is_asha && this->asha->join_wait_zero) {
+-		if (this->asha->flush_pending)
+-			return 0;
+-		this->silence_frames = 0;
+-	}
+-
+ 	total_frames = 0;
+ again:
+ 	written = 0;
+@@ -1104,22 +1104,6 @@ again:
+ 
+ 		if (is_asha && b->asha_positioned) {
+ 			uint64_t samples = b->asha_samples + port->ready_offset / port->frame_size;
+-			if (this->asha->join_wait_zero) {
+-				uint32_t cycle = 256 * (this->block_size / port->frame_size);
+-				int64_t position = this->asha->source_start - this->asha->source_origin + (int64_t)samples;
+-				uint32_t skip;
+-
+-				if (samples != this->sample_count + this->tmp_buffer_used / port->frame_size)
+-					this->tmp_buffer_used = 0;
+-				if (this->tmp_buffer_used == 0) {
+-					skip = position < 0 ? (position < -(int64_t)cycle ? cycle : -position) :
+-						(cycle - position % cycle) % cycle;
+-					if (skip && n_frames) {
+-						drop_frames(this, SPA_MIN(skip, n_frames));
+-						continue;
+-					}
+-				}
+-			}
+ 			if (samples != this->sample_count + this->tmp_buffer_used / port->frame_size) {
+ 				/* A graph gap cannot complete a packet with old partial PCM. */
+ 				this->tmp_buffer_used = 0;
+@@ -1226,7 +1210,8 @@ again:
+ 			asha->packet_time = get_reference_time(this, NULL);
+ 			/* Discarded source frames must leave gaps in the wire sequence. */
+ 			asha->tx_seq = asha_seqnum(this);
+-			if (asha->first_packet_pending && asha->source_epoch_valid && asha->tx_seq != 0) {
++			if (asha->first_packet_pending && asha->source_epoch_valid &&
++					!asha->joined && asha->tx_seq != 0) {
+ 				/* The graph skipped frame zero before the first packet could be sent. */
+ 				reset_buffer(this);
+ 				asha_signal_stall(this);
+@@ -1762,7 +1747,7 @@ static void media_asha_flush(struct impl *this, bool retry)
+ 				asha_check_blocked(this, now);
+ 			spa_log_warn(this->log, "%p: ASHA staged packet expired; dropping seqnum %u for %s",
+ 					this, asha->tx_seq, address);
+-			if (asha->first_packet_pending || asha->join_wait_zero)
++			if (asha->first_packet_pending)
+ 				asha_signal_stall(this);
+ 			if (asha->stalled || ++drops >= ASHA_MAX_BURST)
+ 				goto skip_flush;
+@@ -1812,8 +1797,10 @@ static void media_asha_flush(struct impl *this, bool retry)
+ 		}
+ 
+ 		if (written == ASHA_ENCODED_PKT_SZ) {
++			if (asha->first_packet_pending && asha->joined)
++				spa_log_info(this->log, "%p: ASHA %s joined the running set at seqnum %u",
++						this, address, asha->tx_seq);
+ 			asha->flush_pending = false;
+-			asha->join_wait_zero = false;
+ 			asha->first_packet_pending = false;
+ 			if (sends > 0 && asha->backlog > 0)
+ 				asha->backlog--;
+@@ -1901,7 +1888,7 @@ static int do_start_transport(struct spa_loop *loop, bool async, uint32_t seq,
+ 		asha->input_samples = 0;
+ 		asha->source_initialized = false;
+ 		asha->source_epoch_valid = false;
+-		asha->join_wait_zero = false;
++		asha->joined = false;
+ 		asha->first_packet_pending = true;
+ 		asha_reset_rate(this);
+ 		asha->backlog = 0;
+-- 
+2.56.1
+
+From 4f935239f85b98365a9aa6154f8e4eef4ba28fd8 Mon Sep 17 00:00:00 2001
+From: Andrea Mastellone <1271957-artu72@users.noreply.gitlab.freedesktop.org>
+Date: Mon, 7 Dec 2026 21:40:39 +0100
+Subject: [PATCH 2/2] bluez5: ASHA: share one rate correction across the set
+
+Each side of an ASHA set runs its own rate controller on the median
+completion latency of its link, and setup_matching() applies that
+side's correction to its own resampler. The wire seqnum is derived from
+input_samples, the frames that come out of that resampler, so whenever
+the two controllers settle on different corrections the same seqnum
+carries different audio on the two sides. The offset is the integral of
+the difference and is not bounded: on a Nucleus 7 + Nucleus 8 pair it
+grew from 0 to +14.4 ms in 3 minutes (measured by decoding both sides'
+G.722 from a btmon capture and cross-correlating packets with the same
+seqnum). Bilateral users hear an echo from about 7 ms.
+
+Both links run on the same controller clock, so the true rate is the
+same for both sides. Give the set a single controller: one side runs it
+on the mean of both medians and copies its state to the other, and a
+side that restarts while the other one streams starts from the set's
+state instead of from nominal. If one side's feedback is missing or
+stale, the other one carries on alone as before.
+
+With this change the measured L/R offset stayed within -0.3 to +0.4 ms
+over two 4-minute runs with pause/resume and radio dips.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ spa/plugins/bluez5/media-sink.c | 85 +++++++++++++++++++++++++++++++--
+ 1 file changed, 81 insertions(+), 4 deletions(-)
+
+diff --git a/spa/plugins/bluez5/media-sink.c b/spa/plugins/bluez5/media-sink.c
+index 9e4467b..69e113c 100644
+--- a/spa/plugins/bluez5/media-sink.c
++++ b/spa/plugins/bluez5/media-sink.c
+@@ -120,6 +120,8 @@ struct port {
+ #define ASHA_MAX_BACKLOG        5
+ #define ASHA_MAX_BURST          3
+ #define ASHA_MAX_IN_FLIGHT      3
++/* Age after which the other side's completion feedback is not combined. */
++#define ASHA_FEEDBACK_FRESH     (3 * SPA_NSEC_PER_SEC)
+ 
+ struct spa_bt_asha {
+ 	struct {
+@@ -128,6 +130,9 @@ struct spa_bt_asha {
+ 		double samples[50];
+ 		unsigned int count;
+ 		bool active;
++		/* Last median completion latency, shared with the peer. */
++		double value;
++		uint64_t value_time;
+ 	} feedback;
+ 	struct spa_source flush_source;
+ 	struct spa_source timer_source;
+@@ -275,6 +280,25 @@ static void drop_frames(struct impl *this, uint32_t req);
+ static uint64_t get_reference_time(struct impl *this, uint64_t *duration_ns_ret);
+ static uint64_t asha_seqnum(struct impl *this);
+ 
++/* The other side of the set, if it is currently streaming. */
++static struct impl *asha_active_peer(struct impl *this)
++{
++	struct impl *other;
++
++	if (this->transport == NULL)
++		return NULL;
++	spa_list_for_each(other, &asha_sinks, asha_link) {
++		if (this == other || other->transport == NULL || other->asha == NULL)
++			continue;
++		if (this->transport->hisyncid != other->transport->hisyncid)
++			continue;
++		if (!other->transport_started || other->asha->stalled)
++			return NULL;
++		return other;
++	}
++	return NULL;
++}
++
+ static struct impl *find_other_asha(struct impl *this)
+ {
+ 	struct impl *other;
+@@ -1609,15 +1633,37 @@ static uint64_t asha_seqnum(struct impl *this)
+  * pressure as a clock measurement. */
+ static void asha_reset_rate(struct impl *this)
+ {
++	struct impl *peer = asha_active_peer(this);
++
+ 	spa_zero(this->asha->feedback);
+-	spa_bt_rate_control_init(&this->port.ratectl, 0);
++	/* Keep running at the set's rate rather than at nominal: a rate
++	 * difference between the two sides shifts their audio against each
++	 * other. */
++	if (peer && peer->asha->feedback.active)
++		this->port.ratectl = peer->port.ratectl;
++	else
++		spa_bt_rate_control_init(&this->port.ratectl, 0);
+ 	setup_matching(this);
+ }
+ 
++/* The peer whose feedback can be combined with ours, if any. */
++static struct impl *asha_feedback_peer(struct impl *this, uint64_t now)
++{
++	struct impl *peer = asha_active_peer(this);
++
++	if (peer == NULL || !peer->asha->feedback.active ||
++			peer->asha->feedback.value_time == 0 ||
++			now < peer->asha->feedback.value_time ||
++			now - peer->asha->feedback.value_time > ASHA_FEEDBACK_FRESH)
++		return NULL;
++	return peer;
++}
++
+ static void asha_update_rate(struct impl *this, uint64_t now, int64_t realtime)
+ {
+ 	struct spa_bt_asha *asha = this->asha;
+ 	struct spa_bt_latency *lat = &this->tx_latency;
++	struct impl *peer;
+ 	double value, duration;
+ 	unsigned int i, j;
+ 	int64_t elapsed, wall_elapsed;
+@@ -1666,15 +1712,46 @@ static void asha_update_rate(struct impl *this, uint64_t now, int64_t realtime)
+ 		asha->feedback.samples[j] = value;
+ 	}
+ 	value = (asha->feedback.samples[24] + asha->feedback.samples[25]) / 2;
++	asha->feedback.value = value;
++	asha->feedback.value_time = now;
++
++	/*
++	 * The sequence number comes from the frames this side's resampler
++	 * produced, so if the two sides of a set run different corrections the
++	 * same seqnum carries different audio on each side, and the offset grows
++	 * with the integral of the difference. Both links run on the same
++	 * controller clock, so the set needs one rate: one side (the one whose
++	 * impl has the lower pointer; any fixed order will do) runs the
++	 * controller on the mean of both medians and hands its state to the
++	 * other side. If either side's feedback is missing, the other one
++	 * carries on alone.
++	 */
++	peer = asha_feedback_peer(this, now);
++	if (peer && peer < this) {
++		this->port.ratectl = peer->port.ratectl;
++		asha->feedback.active = true;
++		setup_matching(this);
++		return;
++	}
++	if (peer)
++		value = (value + peer->asha->feedback.value) / 2;
+ 	if (!asha->feedback.active) {
+-		spa_bt_rate_control_init(&this->port.ratectl, value);
++		if (peer)
++			this->port.ratectl = peer->port.ratectl;
++		else
++			spa_bt_rate_control_init(&this->port.ratectl, value);
+ 		asha->feedback.active = true;
+ 	}
+ 	spa_bt_rate_control_update(&this->port.ratectl, value, ASHA_CONN_INTERVAL / 2,
+ 			duration, 5 * SPA_NSEC_PER_SEC, 0.0002);
+ 	setup_matching(this);
+-	spa_log_debug(this->log, "%p: ASHA clock feedback median:%.3f ms correction:%+.3f ppm",
+-			this, value / SPA_NSEC_PER_MSEC, (this->port.ratectl.corr - 1) * 1e6);
++	if (peer) {
++		peer->port.ratectl = this->port.ratectl;
++		setup_matching(peer);
++	}
++	spa_log_debug(this->log, "%p: ASHA clock feedback median:%.3f ms correction:%+.3f ppm%s",
++			this, value / SPA_NSEC_PER_MSEC, (this->port.ratectl.corr - 1) * 1e6,
++			peer ? " (set)" : "");
+ }
+ 
+ static void media_asha_flush(struct impl *this, bool retry)
+-- 
+2.56.1
+
