@@ -12,7 +12,7 @@ well once a few PipeWire fixes are in place. With **two** devices (left + right)
 it did not work in practice: one side received only half of the audio packets,
 a side could stall for good, and even when both sides received everything, left
 and right drifted out of sync. This repository documents why, and provides the
-fixes (two kernel patches, three PipeWire patches) and a small helper service that
+fixes (two kernel patches, four PipeWire patches) and a small helper service that
 make binaural streaming work.
 
 > **Status: experimental.** Tested on one setup (see below), by a bilateral
@@ -43,7 +43,7 @@ make binaural streaming work.
 | OS | Fedora 45, kernel 7.3.8, Secure Boot enabled |
 | Kernel Bluetooth | `bluetooth.ko` rebuilt with the two patches in `patches/` (signed for Secure Boot) |
 | BlueZ | 5.88 (Fedora package, unmodified), `Experimental = true` |
-| PipeWire | 1.6.12 + the three patches in `patches/` (backport, ASHA code of master, MR !3234) |
+| PipeWire | 1.6.12 + the four patches in `patches/` (backport, ASHA code of master, MR !3234, MR !3249) |
 | Bluetooth adapter | Intel AX210 (PCIe/M.2, USB `8087:0032`) |
 
 Result: both sides at the full 50 packets/s, no stalls, both sides start
@@ -212,7 +212,29 @@ packet was dropped after a radio fade. With
 "ASHA … joined the running set at seqnum N". Avoid debug level 4 during tests:
 it logs so much that it changes the timing.
 
-### 5. Helper service: `asha-auto`
+### 5. Reported latency (lip sync)
+
+Players use the latency reported by the audio sink to keep audio and video in
+sync. For an ASHA node it should be one connection interval (20 ms) plus the
+device's *RenderDelay*, the time from receiving a frame to playing it, which
+BlueZ exposes as the `Delay` property of the transport. PipeWire never read
+that property for ASHA transports and used a 125 ms default instead. With
+Nucleus 7 and 8 (RenderDelay 100 ms) every ASHA node reported 145 ms instead of
+120 ms, so players moved the audio 25 ms too early. That is below what is
+usually noticed, but devices with a different RenderDelay can be further off.
+
+`patches/pipewire-1.6.12-asha-render-delay.patch`
+([MR !3249](https://gitlab.freedesktop.org/pipewire/pipewire/-/merge_requests/3249))
+reads `Delay` when the transport appears. Check with
+`pw-dump | grep '"minNs"' | sort | uniq -c` while the devices are connected: the
+ASHA nodes should report 20 ms plus the RenderDelay, in nanoseconds
+(120000000 for a RenderDelay of 100 ms; 145000000 without the patch). To see the
+RenderDelay, look at the `Delay`
+of the transport (in 1/10 ms), e.g. `busctl --system introspect org.bluez
+/org/bluez/hci0/dev_<address>/asha/fd0 org.bluez.MediaTransport1` (the `fd`
+number varies).
+
+### 6. Helper service: `asha-auto`
 
 `asha-auto.py` watches the HCI traffic (through `btmon`) and:
 
@@ -228,7 +250,7 @@ it logs so much that it changes the timing.
 * optionally (`--channels`, see below) restricts the controller's channel map;
 * logs disconnections with their reason.
 
-### 6. Optional: channel map near busy 2.4 GHz Wi-Fi
+### 7. Optional: channel map near busy 2.4 GHz Wi-Fi
 
 The AX210 always used 15 of the 37 BLE data channels and changed the set about
 every 2 seconds, avoiding the middle of the band where the Wi-Fi networks were.
@@ -265,11 +287,12 @@ cd ~/rpmbuild/SRPMS && dnf download --source pipewire
 rpm -i pipewire-1.6.12-*.src.rpm
 cp patches/pipewire-1.6.12-asha-backport.patch \
    patches/pipewire-1.6.12-asha-upstream-ae08e4b.patch \
-   patches/pipewire-1.6.12-asha-set-sync.patch ~/rpmbuild/SOURCES/
+   patches/pipewire-1.6.12-asha-set-sync.patch \
+   patches/pipewire-1.6.12-asha-render-delay.patch ~/rpmbuild/SOURCES/
 
 cd ~/rpmbuild/SPECS
 # add the patches after each Source0 line (the spec has two branches)
-sed -i '/^Source0:/a Patch9001:      pipewire-1.6.12-asha-backport.patch\nPatch9002:      pipewire-1.6.12-asha-upstream-ae08e4b.patch\nPatch9003:      pipewire-1.6.12-asha-set-sync.patch' pipewire.spec
+sed -i '/^Source0:/a Patch9001:      pipewire-1.6.12-asha-backport.patch\nPatch9002:      pipewire-1.6.12-asha-upstream-ae08e4b.patch\nPatch9003:      pipewire-1.6.12-asha-set-sync.patch\nPatch9004:      pipewire-1.6.12-asha-render-delay.patch' pipewire.spec
 # mark the release so the packages are recognisable
 sed -i 's/^Release:\(\s*\)%{baserelease}/Release:\1%{baserelease}.99.asha/' pipewire.spec
 
@@ -283,7 +306,7 @@ systemctl --user restart pipewire pipewire-pulse wireplumber
 sudo systemctl restart bluetooth
 ```
 
-The optional trim (see 4) goes in the same way, as `Patch9004:` after the
+The optional trim (see 4) goes in the same way, as `Patch9005:` after the
 others. To go back to the distribution packages: `sudo dnf distro-sync 'pipewire*'`.
 
 Note: a Fedora update of PipeWire replaces the patched packages; rebuild with
@@ -485,6 +508,7 @@ and `journalctl --user -u wireplumber` for the corrections.
 | Linux kernel | CE length 0 in LE Connection Update; no way for BlueZ to request a CE length | [PATCH RFC v2](https://lore.kernel.org/linux-bluetooth/20261210-le-conn-ce-len-v2-1-a15b9d02a44d@gmail.com/) on linux-bluetooth (10 Dec 2026; [v1](https://lore.kernel.org/linux-bluetooth/20261208-le-conn-ce-len-v1-1-33e3cf037ced@gmail.com/) 8 Dec): default minimum/maximum CE length settable through mgmt |
 | BlueZ | ASHA parameters requested at stream start and, in BlueZ master, 2M only after the audio channel opens (the first stream can fail on 1M); STOP sent after closing the audio channel; a pair needs a CE length | first-stream issue reported in the [!3234](https://gitlab.freedesktop.org/pipewire/pipewire/-/merge_requests/3234) thread (10 Dec 2026); the rest to be discussed; CE length depends on the kernel RFC |
 | PipeWire | binaural start and left/right drift on current master (which replaced our `seq-sync` approach with position-based sequence numbers) | issue [#5644](https://gitlab.freedesktop.org/pipewire/pipewire/-/issues/5644), merge request [!3234](https://gitlab.freedesktop.org/pipewire/pipewire/-/merge_requests/3234) (ready for review since 10 Dec 2026) |
+| PipeWire | ASHA RenderDelay (`Delay` of the transport) ignored: latency reported with a 125 ms default | merge request [!3249](https://gitlab.freedesktop.org/pipewire/pipewire/-/merge_requests/3249) (10 Dec 2026) |
 | Fedora | backport of upstream ASHA fixes to the 1.6.x package | Fedora Bugzilla, component `pipewire` (to be sent) |
 
 ## Reporting results
@@ -509,6 +533,7 @@ Please open an issue with:
 | `patches/pipewire-1.6.12-asha-backport.patch` | upstream ASHA fixes backported to 1.6.12 |
 | `patches/pipewire-1.6.12-asha-upstream-ae08e4b.patch` | ASHA code of PipeWire master (ae08e4b) for 1.6.12 |
 | `patches/pipewire-1.6.12-asha-set-sync.patch` | binaural start and shared rate correction (MR !3234) |
+| `patches/pipewire-1.6.12-asha-render-delay.patch` | use the device's RenderDelay for the reported latency (MR !3249) |
 | `patches/pipewire-1.6.12-asha-set-sync-trim.patch` | optional: trim of the remaining left/right offset |
 | `patches/legacy/pipewire-1.6.12-asha-seq-sync-v10.patch` | earlier left/right synchronisation (superseded) |
 | `patches/linux-7.3-l2cap-le-credits-ident0.patch` | accept LE credits with identifier 0 |
