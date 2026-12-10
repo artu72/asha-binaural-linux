@@ -464,7 +464,12 @@ and `journalctl --user -u wireplumber` for the corrections.
   `sudo systemctl stop bluetooth; sudo modprobe -r btusb && sudo modprobe btusb;
   sudo systemctl start bluetooth`.
 * **A device does not reconnect**: `connect` may need an active scan
-  (`scan on` first), and the phone's Bluetooth must be off.
+  (`scan on` first), and the phone's Bluetooth must be off. If BlueZ shows it
+  as connected but `hcitool con` does not, or `hcitool con` shows it stuck in
+  `state 5`, reset the adapter: `bluetoothctl power off && bluetoothctl power on`.
+  Older versions of `asha-auto.py` could cause this by sending a raw HCI
+  command while the kernel was connecting the second device (fixed: it now
+  waits for the connection setup to finish).
 * **One side at ~25 packets/s**: check that the CE length is applied
   (`le_conn_ce_len`, or `asha-auto` logging "requested ... CE 3.75 ms").
 * **The stream stalls after a while** (one side silent, `send()` busy):

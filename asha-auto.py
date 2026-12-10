@@ -52,9 +52,19 @@
 # --channels the script restricts the controller to the given BLE data channels
 # (HCI LE Set Host Channel Classification), e.g. 0-6,30-36 = 2404-2416 and
 # 2466-2478 MHz, the two band edges, with the Wi-Fi kept in the middle (channel
-# 6). It is sent at start and again at every new connection, since an adapter
-# reset clears it. BLE data channel k is at 2404 + 2k MHz (k <= 10) and at
+# 6). It is sent at start and again after an adapter reset (HCI Reset), which
+# clears it. BLE data channel k is at 2404 + 2k MHz (k <= 10) and at
 # 2428 + 2(k - 11) MHz (k >= 11).
+#
+# Raw HCI commands are not sent while the kernel is setting up an LE
+# connection. In a capture, the kernel cancelled a pending LE Create Connection
+# right after a raw command from this script; the controller completed the
+# connection anyway and the kernel lost track of it. The device then stayed
+# connected to the controller but unknown to the host, and could not reconnect
+# until the adapter was reset. It happened when the second processor
+# reconnected right after the first, e.g. coming back from a phone. The script
+# waits until no LE Create Connection is pending and the link layer has been
+# quiet for a moment.
 #
 # Requires btmon and hcitool (Fedora: bluez, bluez-deprecated) and root.
 import argparse, os, re, struct, subprocess, tempfile, threading, time, collections
@@ -137,6 +147,13 @@ wd_attempts = 0                              # watchdog attempts in the current 
 wd_last = 0.0
 WD_LOW = 22; WD_HIGH = 31; WD_GOOD = 45; WD_SPREAD = 4; WD_SETTLE = 3.0
 WD_MAX = 4; WD_COOLDOWN = 5.0
+create_since = None                          # time of the pending LE (Extended) Create Connection
+conn_activity = 0.0                          # time of the last connection setup command or event
+chmap_at = 0.0                               # do not send the channel map before this time
+RAW_SETTLE = 1.0        # s of quiet after connection setup before a raw HCI command
+RAW_MAX_WAIT = 10.0     # s; then send anyway (a lost connection may never complete)
+CREATE_STALE = 10.0     # s; an older pending create no longer holds raw commands back
+RESET_SETTLE = 3.0      # s after an HCI Reset before sending the channel map
 
 
 def log(msg):
@@ -160,7 +177,26 @@ def le16(v):
     return ["%02x" % (v & 0xff), "%02x" % ((v >> 8) & 0xff)]
 
 
+def wait_link_layer_quiet(what):
+    """Wait until no LE connection is being set up (see the header)."""
+    t0 = time.monotonic()
+    while True:
+        now = time.monotonic()
+        with lock:
+            busy = ((create_since is not None and now - create_since < CREATE_STALE)
+                    or now - conn_activity < RAW_SETTLE)
+        if not busy:
+            break
+        if now - t0 >= RAW_MAX_WAIT:
+            log("%s: LE connection setup still pending after %.0f s, sending anyway" % (what, RAW_MAX_WAIT))
+            return
+        time.sleep(0.05)
+    if time.monotonic() - t0 >= 0.1:
+        log("%s: waited %.1f s for LE connection setup to finish" % (what, time.monotonic() - t0))
+
+
 def send_update(h):
+    wait_link_layer_quiet("%s(%d) update" % (names.get(h, "?"), h))
     iv = round(args.interval / 1.25); to = args.timeout // 10; ce = round(args.ce / 0.625)
     cmd = (["hcitool", "cmd", "0x08", "0x0013"] + le16(h) + le16(iv) + le16(iv)
            + le16(args.latency) + le16(to) + le16(ce) + le16(ce))
@@ -187,6 +223,7 @@ def send_update(h):
 
 
 def send_channel_map():
+    wait_link_layer_quiet("channel map")
     r = subprocess.run(["hcitool", "cmd", "0x08", "0x0014"] + CHMAP[0], capture_output=True, text=True)
     lines = r.stdout.splitlines()
     status = None
@@ -205,7 +242,7 @@ def applier():
         time.sleep(0.2)
         if args.no_apply:
             continue
-        if chmap_due:
+        if chmap_due and time.monotonic() >= chmap_at:
             chmap_due = False
             send_channel_map()
         now = time.monotonic()
@@ -305,7 +342,7 @@ def readn(f, n):
 
 
 def handle_event(d):
-    global chmap_due
+    global create_since, conn_activity
     code = d[0]
     if code == 0x13 and len(d) >= 3:                        # Number of Completed Packets
         for i in range(d[2]):
@@ -349,15 +386,18 @@ def handle_event(d):
             else:
                 pending.discard(h)
                 log("%s(%d): parameter update FAILED, status 0x%02x" % (names.get(h, "?"), h, st))
-        elif sub in (0x01, 0x0a) and len(d) >= 4 and d[3] == 0:   # (Enhanced) Connection Complete
-            h = struct.unpack("<H", d[4:6])[0] & 0x0fff
-            o = 14 if sub == 0x01 else 26
-            if len(d) >= o + 6:
-                iv, lat, to = struct.unpack("<HHH", d[o:o + 6])
-                params[h] = (iv * 1.25, lat, to * 10)
-                log("new connection, handle %d: %.2f ms, latency %d" % (h, iv * 1.25, lat))
-            if CHMAP is not None and not args.no_apply:
-                chmap_due = True
+        elif sub in (0x01, 0x0a) and len(d) >= 4:          # (Enhanced) Connection Complete
+            create_since = None; conn_activity = time.monotonic()
+            if d[3] == 0:
+                h = struct.unpack("<H", d[4:6])[0] & 0x0fff
+                o = 14 if sub == 0x01 else 26
+                if len(d) >= o + 6:
+                    iv, lat, to = struct.unpack("<HHH", d[o:o + 6])
+                    params[h] = (iv * 1.25, lat, to * 10)
+                    log("new connection, handle %d: %.2f ms, latency %d" % (h, iv * 1.25, lat))
+    elif code == 0x0f and len(d) >= 6:                       # Command Status
+        if struct.unpack("<H", d[4:6])[0] in (0x200d, 0x2043) and d[2] != 0:
+            create_since = None                              # create connection rejected
 
 
 tmpdir = tempfile.mkdtemp(prefix="asha-auto-")
@@ -402,9 +442,17 @@ try:
                         last_tx[h] = now
                 elif op == 3 and len(d) >= 2:                     # HCI event
                     handle_event(d)
-                elif op == 2 and len(d) >= 17 and struct.unpack("<H", d[0:2])[0] == 0x2013:
-                    h = struct.unpack("<H", d[3:5])[0] & 0x0fff    # LE Connection Update command
-                    last_cmd[h] = struct.unpack("<HHHHHH", d[5:17])
+                elif op == 2 and len(d) >= 3:                     # HCI command
+                    opc = struct.unpack("<H", d[0:2])[0]
+                    if opc == 0x2013 and len(d) >= 17:            # LE Connection Update
+                        h = struct.unpack("<H", d[3:5])[0] & 0x0fff
+                        last_cmd[h] = struct.unpack("<HHHHHH", d[5:17])
+                    elif opc in (0x200d, 0x2043):                 # LE (Extended) Create Connection
+                        create_since = now; conn_activity = now
+                    elif opc == 0x0c03:                           # HCI Reset: the channel map is lost
+                        create_since = None
+                        if CHMAP is not None and not args.no_apply:
+                            chmap_due = True; chmap_at = now + RESET_SETTLE
                 elif op == 5 and len(d) >= 16:                    # ACL RX: credits
                     h = struct.unpack("<H", d[0:2])[0] & 0x0fff
                     cid = struct.unpack("<H", d[6:8])[0]
