@@ -66,7 +66,12 @@
 # waits until no LE Create Connection is pending and the link layer has been
 # quiet for a moment.
 #
-# Requires btmon and hcitool (Fedora: bluez, bluez-deprecated) and root.
+# Only ASHA devices are touched: a connection counts as one if BlueZ lists the
+# ASHA service (UUID 0xFDF0) for it, or once audio has been sent on it. Other LE
+# connections (a mouse, a keyboard) keep the parameters they asked for; the
+# pre-application above used to move them to the audio parameters as well.
+#
+# Requires btmon, bluetoothctl and hcitool (Fedora: bluez, bluez-deprecated) and root.
 import argparse, os, re, struct, subprocess, tempfile, threading, time, collections
 
 ap = argparse.ArgumentParser()
@@ -154,20 +159,48 @@ RAW_SETTLE = 1.0        # s of quiet after connection setup before a raw HCI com
 RAW_MAX_WAIT = 10.0     # s; then send anyway (a lost connection may never complete)
 CREATE_STALE = 10.0     # s; an older pending create no longer holds raw commands back
 RESET_SETTLE = 3.0      # s after an HCI Reset before sending the channel map
+ASHA_UUID = "0000fdf0-0000-1000-8000-00805f9b34fb"
+asha = set()                                 # handles of devices BlueZ lists with the ASHA service
+others = set()                               # other LE connections (mouse, keyboard...): left alone
+asha_cache = {}                              # address -> (is ASHA, time checked)
+ASHA_RECHECK = 10.0     # s; ask BlueZ again about a connected device not known as ASHA
 
 
 def log(msg):
     print(time.strftime("%H:%M:%S"), ">>", msg, flush=True)
 
 
+def is_asha_addr(addr):
+    """True if BlueZ lists the ASHA service (UUID 0xFDF0) for this device."""
+    now = time.monotonic()
+    hit = asha_cache.get(addr)
+    if hit and (hit[0] or now - hit[1] < ASHA_RECHECK):
+        return hit[0]
+    try:
+        out = subprocess.run(["bluetoothctl", "info", addr], capture_output=True, text=True,
+                             stdin=subprocess.DEVNULL, timeout=5).stdout.lower()
+        res = ASHA_UUID in out
+    except Exception:
+        res = False
+    asha_cache[addr] = (res, now)
+    return res
+
+
 def refresh_names():
     while True:
         try:
             out = subprocess.run(["hcitool", "con"], capture_output=True, text=True).stdout
-            cur = {int(m.group(2)): NAMES.get(m.group(1).upper(), m.group(1)[-5:])
-                   for m in re.finditer(r"LE (\S+) handle (\d+)", out)}
+            conns = [(int(m.group(2)), m.group(1).upper())
+                     for m in re.finditer(r"LE (\S+) handle (\d+)", out)]
+            cur = {h: NAMES.get(a, a[-5:]) for h, a in conns}
+            cur_asha = {h for h, a in conns if is_asha_addr(a)}
             with lock:
+                for h, a in conns:
+                    if h not in cur_asha and h not in others and h not in last_tx:
+                        log("%s(%d): not an ASHA device, its parameters are left alone" % (cur[h], h))
                 names.clear(); names.update(cur)
+                asha.clear(); asha.update(cur_asha)
+                others.clear(); others.update(h for h in cur if h not in cur_asha)
         except Exception:
             pass
         time.sleep(2)
@@ -251,7 +284,8 @@ def applier():
             for h, due in list(pre_due.items()):
                 if now >= due:
                     del pre_due[h]
-                    if h in names and not (h in last_tx and now - last_tx[h] < IDLE_GAP):
+                    if h in names and (h in asha or h in last_tx) \
+                            and not (h in last_tx and now - last_tx[h] < IDLE_GAP):
                         hist = [t for t in pre_hist[h] if now - t < PRE_WINDOW]
                         if len(hist) < PRE_MAX:
                             hist.append(now); todo.append(h)
