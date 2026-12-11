@@ -550,7 +550,7 @@ and `journalctl --user -u wireplumber` for the corrections.
 | BlueZ | ASHA parameters requested at stream start and, in BlueZ master, 2M only after the audio channel opens (the first stream can fail on 1M); STOP sent after closing the audio channel; a pair needs a CE length | first-stream issue reported in the [!3234](https://gitlab.freedesktop.org/pipewire/pipewire/-/merge_requests/3234) thread (10 Dec 2026); cochcoder's RFC requests the ASHA parameters when the device is attached (11 Dec 2026); the rest to be discussed; CE length depends on the kernel series |
 | PipeWire | binaural start and left/right drift on master (which replaced our `seq-sync` approach with position-based sequence numbers) | **merged** into master on 11 Dec 2026: merge request [!3234](https://gitlab.freedesktop.org/pipewire/pipewire/-/merge_requests/3234) (issue [#5644](https://gitlab.freedesktop.org/pipewire/pipewire/-/issues/5644)) |
 | PipeWire | ASHA RenderDelay (`Delay` of the transport) ignored: latency reported with a 125 ms default | **merged** into master on 11 Dec 2026: merge request [!3249](https://gitlab.freedesktop.org/pipewire/pipewire/-/merge_requests/3249) |
-| Fedora | backport of upstream ASHA fixes to the 1.6.x package | Fedora Bugzilla, component `pipewire` (to be sent) |
+| Fedora | backport of upstream ASHA fixes to the 1.6.x package | [Red Hat Bugzilla 2597016](https://bugzilla.redhat.com/show_bug.cgi?id=2597016) (11 Dec 2026), assigned to the package maintainer |
 
 ## Reporting results
 
