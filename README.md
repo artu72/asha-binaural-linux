@@ -178,7 +178,10 @@ master (up to commit ae08e4b) to 1.6.12, on top of the backport.
 
 With a Nucleus 7 + Nucleus 8 pair, master still had two problems. Both are fixed
 by `patches/pipewire-1.6.12-asha-set-sync.patch`, which contains the two commits of
-[MR !3234](https://gitlab.freedesktop.org/pipewire/pipewire/-/merge_requests/3234):
+[MR !3234](https://gitlab.freedesktop.org/pipewire/pipewire/-/merge_requests/3234),
+merged into master on 11 Dec 2026
+([9c2bc7f](https://gitlab.freedesktop.org/pipewire/pipewire/-/commit/9c2bc7fba28676a1d22299699641d6820858e52e),
+[75c0495](https://gitlab.freedesktop.org/pipewire/pipewire/-/commit/75c0495c30e684c4a702a1c39a8a59fd0c6cc0e3)):
 
 * **Start:** when the two transports start in different graph cycles, the
   side that joins second waited until the position reached a multiple of 256
@@ -224,8 +227,14 @@ Nucleus 7 and 8 (RenderDelay 100 ms) every ASHA node reported 145 ms instead of
 usually noticed, but devices with a different RenderDelay can be further off.
 
 `patches/pipewire-1.6.12-asha-render-delay.patch`
-([MR !3249](https://gitlab.freedesktop.org/pipewire/pipewire/-/merge_requests/3249))
-reads `Delay` when the transport appears. Check with
+([MR !3249](https://gitlab.freedesktop.org/pipewire/pipewire/-/merge_requests/3249),
+merged into master on 11 Dec 2026 as
+[ad6efbe](https://gitlab.freedesktop.org/pipewire/pipewire/-/commit/ad6efbe2525c327ec6bfa277cd7c40641d96971e))
+reads `Delay` when the transport appears.
+
+PipeWire master from 11 Dec 2026 on (commit ad6efbe or later) therefore contains
+all the PipeWire changes above; the patches in `patches/` are only needed for
+the 1.6.x releases (the optional trim is not upstream). Check with
 `pw-dump | grep '"minNs"' | sort | uniq -c` while the devices are connected: the
 ASHA nodes should report 20 ms plus the RenderDelay, in nanoseconds
 (120000000 for a RenderDelay of 100 ms; 145000000 without the patch). To see the
@@ -249,6 +258,23 @@ number varies).
   alone (an update during a fade can drop the link);
 * optionally (`--channels`, see below) restricts the controller's channel map;
 * logs disconnections with their reason.
+
+It only changes ASHA devices: a connection counts as one if BlueZ lists the ASHA
+service (UUID `0xFDF0`) for it, or once audio has been sent on it. Other LE
+devices on the same adapter (a mouse, a keyboard) keep the parameters they asked
+for (log: "not an ASHA device, its parameters are left alone"). Raw HCI commands
+are held back while the kernel is setting up an LE connection.
+
+Most of what `asha-auto` does works around something that is missing upstream,
+and becomes unnecessary once that is fixed:
+
+| Function | Compensates for | Unnecessary once |
+|---|---|---|
+| Update with CE length at stream start | kernel sends the update with CE length 0 (see 3) | the kernel uses a CE length (our module parameter already does; the CE length series on linux-bluetooth) |
+| Parameters re-applied while idle (`--no-pre` disables) | devices ask for 30 ms / latency 5 when idle, so every stream starts with an update | the update at stream start carries the CE length, or BlueZ sets the ASHA parameters at connection, as Android does |
+| Rate watchdog | controller placing the two links on top of each other, also when one side reconnects during a stream | the CE length is used when connections are created, and the running link is re-placed when the other side rejoins |
+| Channel map (`--channels`) | crowded 2.4 GHz band | nothing upstream: an optional local setting |
+| Monitor, disconnection reasons, `--no-apply` | — | never: diagnostics |
 
 ### 7. Optional: channel map near busy 2.4 GHz Wi-Fi
 
@@ -471,7 +497,16 @@ and `journalctl --user -u wireplumber` for the corrections.
   command while the kernel was connecting the second device (fixed: it now
   waits for the connection setup to finish).
 * **One side at ~25 packets/s**: check that the CE length is applied
-  (`le_conn_ce_len`, or `asha-auto` logging "requested ... CE 3.75 ms").
+  (`le_conn_ce_len`, or `asha-auto` logging "requested ... CE 3.75 ms"). Also
+  check for other LE devices on the same adapter (`hcitool con`), see below.
+* **Noise on one or both sides with a Bluetooth mouse or keyboard connected**:
+  other LE links whose interval is not a multiple of 20 ms collide with the
+  ASHA links. In our test a keyboard at 22.5 ms left the two processors at about
+  24 and 37 packets/s (50 is the full rate), with or without the CE length; with
+  the keyboard moved to 20 or 40 ms both were back at 50, until the keyboard
+  asked for its own interval again about 30 s later. Connect the mouse and the
+  keyboard through their own USB receiver (e.g. Logitech Bolt), not through the
+  Bluetooth adapter used for ASHA.
 * **The stream stalls after a while** (one side silent, `send()` busy):
   identifier-0 credits being dropped — see 2.
 * **Disconnections**: the service logs every disconnection with its HCI
@@ -510,10 +545,11 @@ and `journalctl --user -u wireplumber` for the corrections.
 | Component | Issue | Where |
 |---|---|---|
 | Linux kernel | LE Flow Control Credit with identifier 0 dropped (stalls) | **applied** to bluetooth-next on 8 Dec 2026 as [ebfbab77a6c2](https://git.kernel.org/bluetooth/bluetooth-next/c/ebfbab77a6c2) ([PATCH v2](https://lore.kernel.org/linux-bluetooth/20261208-l2cap-le-credits-ident0-v2-1-780a8b035007@gmail.com/)); expected in a future mainline release, until then rebuild the module |
-| Linux kernel | CE length 0 in LE Connection Update; no way for BlueZ to request a CE length | [PATCH RFC v2](https://lore.kernel.org/linux-bluetooth/20261210-le-conn-ce-len-v2-1-a15b9d02a44d@gmail.com/) on linux-bluetooth (10 Dec 2026; [v1](https://lore.kernel.org/linux-bluetooth/20261208-le-conn-ce-len-v1-1-33e3cf037ced@gmail.com/) 8 Dec): default minimum/maximum CE length settable through mgmt |
-| BlueZ | ASHA parameters requested at stream start and, in BlueZ master, 2M only after the audio channel opens (the first stream can fail on 1M); STOP sent after closing the audio channel; a pair needs a CE length | first-stream issue reported in the [!3234](https://gitlab.freedesktop.org/pipewire/pipewire/-/merge_requests/3234) thread (10 Dec 2026); the rest to be discussed; CE length depends on the kernel RFC |
-| PipeWire | binaural start and left/right drift on current master (which replaced our `seq-sync` approach with position-based sequence numbers) | issue [#5644](https://gitlab.freedesktop.org/pipewire/pipewire/-/issues/5644), merge request [!3234](https://gitlab.freedesktop.org/pipewire/pipewire/-/merge_requests/3234) (ready for review since 10 Dec 2026) |
-| PipeWire | ASHA RenderDelay (`Delay` of the transport) ignored: latency reported with a 125 ms default | merge request [!3249](https://gitlab.freedesktop.org/pipewire/pipewire/-/merge_requests/3249) (10 Dec 2026) |
+| Linux kernel | CE length 0 in LE Connection Update; no way for BlueZ to request a CE length | our [PATCH RFC v2](https://lore.kernel.org/linux-bluetooth/20261210-le-conn-ce-len-v2-1-a15b9d02a44d@gmail.com/) (10 Dec 2026) is withdrawn in favour of cochcoder's series, now [RFC v6](https://lore.kernel.org/linux-bluetooth/20261210215230.929887-1-cochcoder@proton.me/) (per-device CE length through mgmt), with our measurements. Under discussion: the maintainer is concerned about other devices sharing the controller; our keyboard/mouse test (see Troubleshooting) is in the thread |
+| BlueZ | `bluetoothd` crashes (use-after-free) when a connected ASHA device is blocked or removed | [PATCH BlueZ](https://lore.kernel.org/linux-bluetooth/20261210-asha-endpoint-unregister-v1-1-8245d288c045@gmail.com/) "asha: Unregister endpoint when removing device" (10 Dec 2026), reviewed |
+| BlueZ | ASHA parameters requested at stream start and, in BlueZ master, 2M only after the audio channel opens (the first stream can fail on 1M); STOP sent after closing the audio channel; a pair needs a CE length | first-stream issue reported in the [!3234](https://gitlab.freedesktop.org/pipewire/pipewire/-/merge_requests/3234) thread (10 Dec 2026); cochcoder's RFC requests the ASHA parameters when the device is attached (11 Dec 2026); the rest to be discussed; CE length depends on the kernel series |
+| PipeWire | binaural start and left/right drift on master (which replaced our `seq-sync` approach with position-based sequence numbers) | **merged** into master on 11 Dec 2026: merge request [!3234](https://gitlab.freedesktop.org/pipewire/pipewire/-/merge_requests/3234) (issue [#5644](https://gitlab.freedesktop.org/pipewire/pipewire/-/issues/5644)) |
+| PipeWire | ASHA RenderDelay (`Delay` of the transport) ignored: latency reported with a 125 ms default | **merged** into master on 11 Dec 2026: merge request [!3249](https://gitlab.freedesktop.org/pipewire/pipewire/-/merge_requests/3249) |
 | Fedora | backport of upstream ASHA fixes to the 1.6.x package | Fedora Bugzilla, component `pipewire` (to be sent) |
 
 ## Reporting results
