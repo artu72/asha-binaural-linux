@@ -42,7 +42,7 @@ make binaural streaming work.
 | Devices | Cochlear Nucleus 7 (left) + Cochlear Nucleus 8 (right), same HiSyncId |
 | OS | Fedora 45, kernel 7.3.8, Secure Boot enabled |
 | Kernel Bluetooth | `bluetooth.ko` rebuilt with the two patches in `patches/` (signed for Secure Boot) |
-| BlueZ | 5.88 (Fedora package, unmodified), `Experimental = true` |
+| BlueZ | 5.88, `Experimental = true`. The results below were measured with the unmodified Fedora package. Since 10 Dec 2026 we run it with our crash fix (see Upstream status), which does not touch streaming, and since 12 Dec with the ASHA code of BlueZ master backported, to test cochcoder's RFC. Neither is required |
 | PipeWire | 1.6.12 + the five patches in `patches/` (backport, ASHA code of master, MR !3234, MR !3249, MR !3254) |
 | Bluetooth adapter | Intel AX210 (PCIe/M.2, USB `8087:0032`) |
 
