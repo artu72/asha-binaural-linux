@@ -1,0 +1,181 @@
+bluez5: ASHA: keep the surviving side running on leader loss (MR !3254)
+
+Applies on top of pipewire-1.6.12-asha-render-delay.patch. Upstream
+commits by Kyle Pepper, merged into PipeWire master on 12 Dec 2026:
+
+  b25344354 bluez5: Preserve the surviving ASHA member on leader loss
+  7a6955a25 bluez5: Preserve ASHA sender sequencing across clock handover
+
+Without them, when the set leader disconnects the other side stalls
+after a few seconds and both stay silent, even after the leader comes
+back. With them the surviving side keeps its transport and the
+returning side rejoins on the same timeline. There is still a gap of
+about 2.4 s on the survivor while the set sink moves to it.
+
+With these five patches the ASHA code in media-sink.c is identical to
+master 7a6955a25. Not included: the ASHA feature commits ddafa2f78
+(hardware volume), 244d368ba (output routes), 3fde1c214 (profile index)
+and e193583e8 (hide follower cards in pulse).
+
+diff --git a/spa/plugins/bluez5/bluez5-device.c b/spa/plugins/bluez5/bluez5-device.c
+index 65e78da..83eae21 100644
+--- a/spa/plugins/bluez5/bluez5-device.c
++++ b/spa/plugins/bluez5/bluez5-device.c
+@@ -1731,7 +1731,8 @@ static bool device_set_refresh_asha(struct impl *this)
+ 	struct device_set next = { .impl = this };
+ 	struct device_set *old = &this->device_set;
+ 	struct spa_bt_transport *before = NULL, *after = NULL;
+-	bool retain;
++	struct node *set_node = &this->nodes[DEVICE_ID_SINK_SET];
++	bool retain, leader_changed;
+ 	unsigned int i;
+ 
+ 	if (this->profile != DEVICE_PROFILE_ASHA || !old->sink_enabled)
+@@ -1745,17 +1746,27 @@ static bool device_set_refresh_asha(struct impl *this)
+ 		if (next.sink[i].transport && next.sink[i].transport->device == this->bt_dev)
+ 			after = next.sink[i].transport;
+ 
+-	retain = next.sink_enabled && old->leader == next.leader &&
++	leader_changed = old->leader != next.leader;
++	retain = next.sink_enabled &&
+ 		spa_streq(old->path, next.path) && before && before == after;
+ 	device_set_clear(this, &next);
+ 	if (!retain)
+ 		return false;
+ 
+-	/* The combine node already watches both side paths. Refresh only listeners
+-	 * and volume targets; re-emitting nodes would reacquire the running ear. */
++	/* Only the public set node changes owner. Keep the healthy physical node. */
++	if (leader_changed && set_node->active) {
++		spa_device_emit_object_info(&this->hooks, DEVICE_ID_SINK_SET, NULL);
++		set_node->active = false;
++	}
+ 	device_set_update(this, old, this->profile);
+-	if (old->leader && this->nodes[DEVICE_ID_SINK_SET].active)
+-		device_set_update_volumes(&this->nodes[DEVICE_ID_SINK_SET]);
++	if (old->leader) {
++		if (!set_node->active)
++			emit_device_set_node(this, DEVICE_ID_SINK_SET);
++		else
++			device_set_update_volumes(set_node);
++	}
++	if (leader_changed)
++		this->info.change_mask |= SPA_DEVICE_CHANGE_MASK_PROPS;
+ 	return true;
+ }
+ 
+diff --git a/spa/plugins/bluez5/media-sink.c b/spa/plugins/bluez5/media-sink.c
+index 69e113c..6a53aa2 100644
+--- a/spa/plugins/bluez5/media-sink.c
++++ b/spa/plugins/bluez5/media-sink.c
+@@ -293,25 +293,9 @@ static struct impl *asha_active_peer(struct impl *this)
+ 		if (this->transport->hisyncid != other->transport->hisyncid)
+ 			continue;
+ 		if (!other->transport_started || other->asha->stalled)
+-			return NULL;
+-		return other;
+-	}
+-	return NULL;
+-}
+-
+-static struct impl *find_other_asha(struct impl *this)
+-{
+-	struct impl *other;
+-
+-	spa_list_for_each(other, &asha_sinks, asha_link) {
+-		if (this == other)
+ 			continue;
+-
+-		if (this->transport->hisyncid == other->transport->hisyncid) {
+-			return other;
+-		}
++		return other;
+ 	}
+-
+ 	return NULL;
+ }
+ 
+@@ -2802,6 +2786,39 @@ static int impl_node_port_reuse_buffer(void *object, uint32_t port_id, uint32_t
+ 	return -ENOTSUP;
+ }
+ 
++static int64_t asha_graph_sample(const struct impl *this,
++		const struct spa_io_clock *clock, uint32_t frames)
++{
++	int64_t sample = (clock->position + clock->duration) * clock->rate.num *
++		this->port.current_format.info.raw.rate / clock->rate.denom;
++
++	sample -= frames;
++	if (this->port.rate_match)
++		sample -= this->port.rate_match->delay;
++	return sample;
++}
++
++static void asha_rebase_graph(struct impl *this, const struct spa_io_clock *clock,
++		uint32_t frames)
++{
++	struct spa_bt_asha *asha = this->asha;
++	int64_t start = asha_graph_sample(this, clock, frames) - (int64_t)asha->input_samples;
++
++	/* Keep the running ear's sample-to-sequence mapping on the new graph. */
++	asha->source_origin += start - asha->source_start;
++	asha->source_start = start;
++	asha->source_clock = clock->id;
++	asha->graph_initialized = false;
++
++	drop_frames(this, UINT32_MAX);
++	this->tmp_buffer_used = 0;
++	asha->flush_pending = false;
++	asha->packet_blocked = false;
++	asha->backlog = 0;
++	reset_buffer(this);
++	spa_log_debug(this->log, "%p: ASHA graph handover; keeping transport active", this);
++}
++
+ static bool asha_queue_buffer(struct impl *this, struct buffer *buffer, uint32_t frames)
+ {
+ 	struct spa_bt_asha *asha = this->asha;
+@@ -2810,10 +2827,17 @@ static bool asha_queue_buffer(struct impl *this, struct buffer *buffer, uint32_t
+ 
+ 	if (asha->stalled)
+ 		return false;
+-	if (asha->graph_initialized && (!positioned || clock->id != asha->graph_id ||
+-			clock->rate.denom != asha->graph_rate || clock->rate.num != asha->graph_rate_num ||
+-			clock->position < asha->graph_position))
+-		goto recover;
++	if (asha->graph_initialized) {
++		if (!positioned || clock->rate.denom != asha->graph_rate ||
++				clock->rate.num != asha->graph_rate_num)
++			goto recover;
++		if (clock->id != asha->graph_id || clock->position < asha->graph_position) {
++			if (!asha->source_epoch_valid || asha->first_packet_pending ||
++					asha_active_peer(this) != NULL)
++				goto recover;
++			asha_rebase_graph(this, clock, frames);
++		}
++	}
+ 	if (positioned) {
+ 		uint64_t expected = asha->graph_position + asha->graph_duration;
+ 
+@@ -2821,11 +2845,7 @@ static bool asha_queue_buffer(struct impl *this, struct buffer *buffer, uint32_t
+ 			int64_t start;
+ 			if (asha->input_samples || asha->set_timer)
+ 				goto recover;
+-			start = (clock->position + clock->duration) * clock->rate.num *
+-				this->port.current_format.info.raw.rate / clock->rate.denom;
+-			start -= frames;
+-			if (this->port.rate_match)
+-				start -= this->port.rate_match->delay;
++			start = asha_graph_sample(this, clock, frames);
+ 			asha->source_start = asha->source_origin = start;
+ 			asha->source_clock = clock->id;
+ 			asha->source_initialized = true;
+@@ -2945,7 +2965,7 @@ static int impl_node_process(void *object)
+ 	media_iso_rate_match(this);
+ 
+ 	if (this->codec->kind == MEDIA_CODEC_ASHA && !this->asha->set_timer) {
+-		struct impl *other = find_other_asha(this);
++		struct impl *other = asha_active_peer(this);
+ 		if (other && other->asha->ref_t0 != 0) {
+ 			this->asha->ref_t0 = other->asha->ref_t0;
+ 			this->seqnum = 0;

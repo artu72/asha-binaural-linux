@@ -43,7 +43,7 @@ make binaural streaming work.
 | OS | Fedora 45, kernel 7.3.8, Secure Boot enabled |
 | Kernel Bluetooth | `bluetooth.ko` rebuilt with the two patches in `patches/` (signed for Secure Boot) |
 | BlueZ | 5.88 (Fedora package, unmodified), `Experimental = true` |
-| PipeWire | 1.6.12 + the four patches in `patches/` (backport, ASHA code of master, MR !3234, MR !3249) |
+| PipeWire | 1.6.12 + the five patches in `patches/` (backport, ASHA code of master, MR !3234, MR !3249, MR !3254) |
 | Bluetooth adapter | Intel AX210 (PCIe/M.2, USB `8087:0032`) |
 
 Result: both sides at the full 50 packets/s, no stalls, both sides start
@@ -209,6 +209,18 @@ approach, for the 1.6.12 backport alone: it compared and renumbered the two
 sides' sequence numbers, padding or dropping audio. It worked (±3 ms), but the
 approach above replaces it.
 
+When one side disconnects, the other one used to stall after a few seconds if
+the lost side was the set leader, and both stayed silent even after it came
+back. `patches/pipewire-1.6.12-asha-leader-loss.patch` (cochcoder's
+[MR !3254](https://gitlab.freedesktop.org/pipewire/pipewire/-/merge_requests/3254),
+merged into master on 12 Dec 2026 as
+[b253443](https://gitlab.freedesktop.org/pipewire/pipewire/-/commit/b25344354)
+and [7a6955a](https://gitlab.freedesktop.org/pipewire/pipewire/-/commit/7a6955a25))
+keeps the surviving side running, and the returning side rejoins on the same
+timeline. In our tests, losing the follower was seamless. Losing the leader
+still left a gap of about 2.4 s on the other side, and after the rejoin the two
+sides could sound out of step even though their packets were aligned.
+
 In `journalctl --user -u wireplumber`, "ASHA staged packet expired" means a
 packet was dropped after a radio fade. With
 `WIREPLUMBER_DEBUG=spa.bluez5.sink.media:3` (info) the log also shows
@@ -232,7 +244,7 @@ merged into master on 11 Dec 2026 as
 [ad6efbe](https://gitlab.freedesktop.org/pipewire/pipewire/-/commit/ad6efbe2525c327ec6bfa277cd7c40641d96971e))
 reads `Delay` when the transport appears.
 
-PipeWire master from 11 Dec 2026 on (commit ad6efbe or later) therefore contains
+PipeWire master from 12 Dec 2026 on (commit 7a6955a or later) therefore contains
 all the PipeWire changes above; the patches in `patches/` are only needed for
 the 1.6.x releases (the optional trim is not upstream). Check with
 `pw-dump | grep '"minNs"' | sort | uniq -c` while the devices are connected: the
@@ -314,11 +326,12 @@ rpm -i pipewire-1.6.12-*.src.rpm
 cp patches/pipewire-1.6.12-asha-backport.patch \
    patches/pipewire-1.6.12-asha-upstream-ae08e4b.patch \
    patches/pipewire-1.6.12-asha-set-sync.patch \
-   patches/pipewire-1.6.12-asha-render-delay.patch ~/rpmbuild/SOURCES/
+   patches/pipewire-1.6.12-asha-render-delay.patch \
+   patches/pipewire-1.6.12-asha-leader-loss.patch ~/rpmbuild/SOURCES/
 
 cd ~/rpmbuild/SPECS
 # add the patches after each Source0 line (the spec has two branches)
-sed -i '/^Source0:/a Patch9001:      pipewire-1.6.12-asha-backport.patch\nPatch9002:      pipewire-1.6.12-asha-upstream-ae08e4b.patch\nPatch9003:      pipewire-1.6.12-asha-set-sync.patch\nPatch9004:      pipewire-1.6.12-asha-render-delay.patch' pipewire.spec
+sed -i '/^Source0:/a Patch9001:      pipewire-1.6.12-asha-backport.patch\nPatch9002:      pipewire-1.6.12-asha-upstream-ae08e4b.patch\nPatch9003:      pipewire-1.6.12-asha-set-sync.patch\nPatch9004:      pipewire-1.6.12-asha-render-delay.patch\nPatch9005:      pipewire-1.6.12-asha-leader-loss.patch' pipewire.spec
 # mark the release so the packages are recognisable
 sed -i 's/^Release:\(\s*\)%{baserelease}/Release:\1%{baserelease}.99.asha/' pipewire.spec
 
@@ -332,8 +345,9 @@ systemctl --user restart pipewire pipewire-pulse wireplumber
 sudo systemctl restart bluetooth
 ```
 
-The optional trim (see 4) goes in the same way, as `Patch9005:` after the
-others. To go back to the distribution packages: `sudo dnf distro-sync 'pipewire*'`.
+The optional trim (see 4) goes in the same way, as `Patch9006:` after the
+others (it still applies on top of the leader-loss patch, but we tested it only
+without it). To go back to the distribution packages: `sudo dnf distro-sync 'pipewire*'`.
 
 Note: a Fedora update of PipeWire replaces the patched packages; rebuild with
 the same steps (the patches may need refreshing for a newer version).
@@ -534,8 +548,9 @@ and `journalctl --user -u wireplumber` for the corrections.
 * When a stream stops, BlueZ closes the audio channel before it sends STOP, and
   the devices answer with an error (`bluetoothd`: "Failed to send
   AudioControlPoint command: 4"). Harmless, the audio is already stopped.
-* If one side's link is lost, the whole set stops after a few seconds and
-  restarts with the next stream.
+* If the set leader's link is lost, the other side has a gap of about 2.4 s
+  before it continues alone, and after the leader rejoins the two sides can
+  sound out of step (see 4). Losing the other side is seamless.
 * The rebuilt kernel module must be rebuilt for every kernel update.
 * The channel map for `--channels` is chosen by hand; `asha-auto` could pick the
   cleanest channels itself by watching the controller's own map for a while.
@@ -547,9 +562,10 @@ and `journalctl --user -u wireplumber` for the corrections.
 | Linux kernel | LE Flow Control Credit with identifier 0 dropped (stalls) | **applied** to bluetooth-next on 8 Dec 2026 as [ebfbab77a6c2](https://git.kernel.org/bluetooth/bluetooth-next/c/ebfbab77a6c2) ([PATCH v2](https://lore.kernel.org/linux-bluetooth/20261208-l2cap-le-credits-ident0-v2-1-780a8b035007@gmail.com/)); expected in a future mainline release, until then rebuild the module |
 | Linux kernel | CE length 0 in LE Connection Update; no way for BlueZ to request a CE length | our [PATCH RFC v2](https://lore.kernel.org/linux-bluetooth/20261210-le-conn-ce-len-v2-1-a15b9d02a44d@gmail.com/) (10 Dec 2026) is withdrawn in favour of cochcoder's series, now [RFC v6](https://lore.kernel.org/linux-bluetooth/20261210215230.929887-1-cochcoder@proton.me/) (per-device CE length through mgmt), with our measurements. Under discussion: the maintainer is concerned about other devices sharing the controller; our keyboard/mouse test (see Troubleshooting) is in the thread |
 | BlueZ | `bluetoothd` crashes (use-after-free) when a connected ASHA device is blocked or removed | [PATCH BlueZ](https://lore.kernel.org/linux-bluetooth/20261210-asha-endpoint-unregister-v1-1-8245d288c045@gmail.com/) "asha: Unregister endpoint when removing device" (10 Dec 2026), **applied** to BlueZ master on 11 Dec 2026 as [4292e8c5b41b](https://git.kernel.org/pub/scm/bluetooth/bluez.git/commit/?id=4292e8c5b41b); expected in the next BlueZ release after 5.88 |
-| BlueZ | ASHA parameters requested at stream start and, in BlueZ master, 2M only after the audio channel opens (the first stream can fail on 1M); STOP sent after closing the audio channel; a pair needs a CE length | first-stream issue reported in the [!3234](https://gitlab.freedesktop.org/pipewire/pipewire/-/merge_requests/3234) thread (10 Dec 2026); cochcoder's RFC requests the ASHA parameters when the device is attached (11 Dec 2026); the rest to be discussed; CE length depends on the kernel series |
+| BlueZ | ASHA parameters requested at stream start and, in BlueZ master, 2M only after the audio channel opens (the first stream can fail on 1M); STOP sent after closing the audio channel; a pair needs a CE length | first-stream issue reported in the [!3234](https://gitlab.freedesktop.org/pipewire/pipewire/-/merge_requests/3234) thread (10 Dec 2026); cochcoder's RFC requests the ASHA parameters when the device is attached (11 Dec 2026), and its v2 (12 Dec 2026) also requests 2M at attach: tested here on Nucleus 7 + 8 ([results](https://lore.kernel.org/linux-bluetooth/c8445e62b121825ce8b051378453b14d4ecf90af.camel@gmail.com/)), harmless on the 1M-only Nucleus 7, but the devices ask for their own parameters again within 2-3 s, and the stored 1 s timeout makes reconnections fragile near the edge of range; the rest to be discussed; CE length depends on the kernel series |
 | PipeWire | binaural start and left/right drift on master (which replaced our `seq-sync` approach with position-based sequence numbers) | **merged** into master on 11 Dec 2026: merge request [!3234](https://gitlab.freedesktop.org/pipewire/pipewire/-/merge_requests/3234) (issue [#5644](https://gitlab.freedesktop.org/pipewire/pipewire/-/issues/5644)) |
 | PipeWire | ASHA RenderDelay (`Delay` of the transport) ignored: latency reported with a 125 ms default | **merged** into master on 11 Dec 2026: merge request [!3249](https://gitlab.freedesktop.org/pipewire/pipewire/-/merge_requests/3249) |
+| PipeWire | losing the set leader silences both sides | cochcoder's merge request [!3254](https://gitlab.freedesktop.org/pipewire/pipewire/-/merge_requests/3254), tested here, **merged** into master on 12 Dec 2026; the remaining 2.4 s gap is addressed by WirePlumber [!1009](https://gitlab.freedesktop.org/pipewire/wireplumber/-/merge_requests/1009) (open, needs WirePlumber master) |
 | Fedora | backport of upstream ASHA fixes to the 1.6.x package | [Red Hat Bugzilla 2597016](https://bugzilla.redhat.com/show_bug.cgi?id=2597016) (11 Dec 2026), assigned to the package maintainer |
 
 ## Reporting results
@@ -575,6 +591,7 @@ Please open an issue with:
 | `patches/pipewire-1.6.12-asha-upstream-ae08e4b.patch` | ASHA code of PipeWire master (ae08e4b) for 1.6.12 |
 | `patches/pipewire-1.6.12-asha-set-sync.patch` | binaural start and shared rate correction (MR !3234) |
 | `patches/pipewire-1.6.12-asha-render-delay.patch` | use the device's RenderDelay for the reported latency (MR !3249) |
+| `patches/pipewire-1.6.12-asha-leader-loss.patch` | keep the surviving side running when the set leader is lost (MR !3254) |
 | `patches/pipewire-1.6.12-asha-set-sync-trim.patch` | optional: trim of the remaining left/right offset |
 | `patches/legacy/pipewire-1.6.12-asha-seq-sync-v10.patch` | earlier left/right synchronisation (superseded) |
 | `patches/linux-7.3-l2cap-le-credits-ident0.patch` | accept LE credits with identifier 0 |
