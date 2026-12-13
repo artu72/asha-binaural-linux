@@ -12,7 +12,7 @@ well once a few PipeWire fixes are in place. With **two** devices (left + right)
 it did not work in practice: one side received only half of the audio packets,
 a side could stall for good, and even when both sides received everything, left
 and right drifted out of sync. This repository documents why, and provides the
-fixes (two kernel patches, four PipeWire patches) and a small helper service that
+fixes (two kernel patches, six PipeWire patches) and a small helper service that
 make binaural streaming work.
 
 > **Status: experimental.** Tested on one setup (see below), by a bilateral
@@ -43,7 +43,7 @@ make binaural streaming work.
 | OS | Fedora 45, kernel 7.3.8, Secure Boot enabled |
 | Kernel Bluetooth | `bluetooth.ko` rebuilt with the two patches in `patches/` (signed for Secure Boot) |
 | BlueZ | 5.88, `Experimental = true`. The results below were measured with the unmodified Fedora package. Since 10 Dec 2026 we run it with our crash fix (see Upstream status), which does not touch streaming, and since 12 Dec with the ASHA code of BlueZ master backported, to test cochcoder's RFC. Neither is required |
-| PipeWire | 1.6.12 + the five patches in `patches/` (backport, ASHA code of master, MR !3234, MR !3249, MR !3254) |
+| PipeWire | 1.6.12 + the six patches in `patches/` (backport, ASHA code of master, MR !3234, MR !3249, MR !3254, hardware volume) |
 | Bluetooth adapter | Intel AX210 (PCIe/M.2, USB `8087:0032`) |
 
 Result: both sides at the full 50 packets/s, no stalls, both sides start
@@ -74,9 +74,13 @@ able to carry that over LE.
 | Intel AX210 (LE ACL MTU 251) | **Works** |
 | Intel Wireless-AC 9560 (older notebook) | **Unreliable**: drops the link when connection parameters are updated while the device uses peripheral latency |
 
-**Start here:** check your adapter before anything else (no devices needed):
+**Start here:** check your adapter before anything else (no devices needed).
+The script works on its own, so there is no need to clone the repository; it
+needs `hcitool` (Fedora: `sudo dnf install bluez-deprecated`; part of the
+`bluez` package on Debian and Ubuntu):
 
 ```bash
+wget https://raw.githubusercontent.com/artu72/asha-binaural-linux/main/asha-check.py
 sudo python3 asha-check.py          # or: asha-check.py hci1 for a second adapter
 ```
 
@@ -244,9 +248,7 @@ merged into master on 11 Dec 2026 as
 [ad6efbe](https://gitlab.freedesktop.org/pipewire/pipewire/-/commit/ad6efbe2525c327ec6bfa277cd7c40641d96971e))
 reads `Delay` when the transport appears.
 
-PipeWire master from 12 Dec 2026 on (commit 7a6955a or later) therefore contains
-all the PipeWire changes above; the patches in `patches/` are only needed for
-the 1.6.x releases (the optional trim is not upstream). Check with
+Check with
 `pw-dump | grep '"minNs"' | sort | uniq -c` while the devices are connected: the
 ASHA nodes should report 20 ms plus the RenderDelay, in nanoseconds
 (120000000 for a RenderDelay of 100 ms; 145000000 without the patch). To see the
@@ -255,7 +257,31 @@ of the transport (in 1/10 ms), e.g. `busctl --system introspect org.bluez
 /org/bluez/hci0/dev_<address>/asha/fd0 org.bluez.MediaTransport1` (the `fd`
 number varies).
 
-### 6. Helper service: `asha-auto`
+### 6. Volume
+
+In PipeWire 1.6.12 the desktop volume of an ASHA sink only scales the audio in
+software: the devices' own ASHA Volume stays at its maximum (127). WirePlumber
+also saves no volume for ASHA, because the ASHA device has no output route, so
+every reconnection starts at 100%.
+
+`patches/pipewire-1.6.12-asha-hw-volume.patch` backports three commits by
+cochcoder that are in master (ddafa2f78 hardware volume, 244d368ba output
+routes, 3fde1c214 profile index). With them the volume slider sets the ASHA
+Volume of both devices (0–127, the same value on both sides, 0 mutes), with no
+extra software attenuation, and the volume is restored after a reconnection. In
+our use since 12 Dec 2026, moving the slider during playback caused no
+glitches.
+
+One limitation: the volume is saved under the card of the set leader (the
+device that connected first). Each leader has its own saved value, so after a
+change with one side as leader, the old value comes back the next time the
+other side connects first.
+
+PipeWire master from 12 Dec 2026 on (commit 7a6955a or later) contains all the
+PipeWire changes in sections 4–6; the patches in `patches/` are only needed for
+the 1.6.x releases (the optional trim is not upstream).
+
+### 7. Helper service: `asha-auto`
 
 `asha-auto.py` watches the HCI traffic (through `btmon`) and:
 
@@ -263,7 +289,8 @@ number varies).
   timeout 1000 ms, CE length 3.75 ms) at stream start, unless the kernel already
   did (see 3);
 * brings the devices back to those parameters while audio is stopped (they ask
-  for 30 ms / latency 5), so the next stream starts with them in place;
+  for 30 ms / latency 5), so the next stream starts with them in place. Turn
+  this off with `--no-pre` if you use the rebuilt kernel module (see below);
 * *rate watchdog*: if one side stays at a steady 22–31 packets/s while the
   other runs at ~50/s, the links' events are colliding: it re-applies the
   parameters to the slow side only. Other rates are radio fades and are left
@@ -283,12 +310,22 @@ and becomes unnecessary once that is fixed:
 | Function | Compensates for | Unnecessary once |
 |---|---|---|
 | Update with CE length at stream start | kernel sends the update with CE length 0 (see 3) | the kernel uses a CE length (our module parameter already does; the CE length series on linux-bluetooth) |
-| Parameters re-applied while idle (`--no-pre` disables) | devices ask for 30 ms / latency 5 when idle, so every stream starts with an update | the update at stream start carries the CE length, or BlueZ sets the ASHA parameters at connection, as Android does |
+| Parameters re-applied while idle (`--no-pre` disables) | devices ask for 30 ms / latency 5 when idle, so every stream starts with an update | already now with the rebuilt kernel module (`le_conn_ce_len`): use `--no-pre`. Without the module: once the update at stream start carries the CE length, or BlueZ sets the ASHA parameters at connection, as Android does |
 | Rate watchdog | controller placing the two links on top of each other, also when one side reconnects during a stream | the CE length is used when connections are created, and the running link is re-placed when the other side rejoins |
 | Channel map (`--channels`) | crowded 2.4 GHz band | nothing upstream: an optional local setting |
 | Monitor, disconnection reasons, `--no-apply` | — | never: diagnostics |
 
-### 7. Optional: channel map near busy 2.4 GHz Wi-Fi
+**With the rebuilt kernel module, use `--no-pre`.** The module puts the CE
+length in the update at stream start, so the idle re-application no longer
+helps. It also does harm: the devices are already at 20 ms, but BlueZ and the
+kernel still send the update when the stream starts, and while it completes
+one side gets only every other packet. In a blind test, 2 of 3 starts with the
+idle re-application lost 13–19 packets in the first second, against 0–1 with
+`--no-pre`. In two days of daily use with `--no-pre` (85 stream starts), 81
+starts lost at most one packet in the first second. Without the module, keep
+the default: we measured the difference only with the module.
+
+### 8. Optional: channel map near busy 2.4 GHz Wi-Fi
 
 The AX210 always used 15 of the 37 BLE data channels and changed the set about
 every 2 seconds, avoiding the middle of the band where the Wi-Fi networks were.
@@ -327,11 +364,12 @@ cp patches/pipewire-1.6.12-asha-backport.patch \
    patches/pipewire-1.6.12-asha-upstream-ae08e4b.patch \
    patches/pipewire-1.6.12-asha-set-sync.patch \
    patches/pipewire-1.6.12-asha-render-delay.patch \
-   patches/pipewire-1.6.12-asha-leader-loss.patch ~/rpmbuild/SOURCES/
+   patches/pipewire-1.6.12-asha-leader-loss.patch \
+   patches/pipewire-1.6.12-asha-hw-volume.patch ~/rpmbuild/SOURCES/
 
 cd ~/rpmbuild/SPECS
 # add the patches after each Source0 line (the spec has two branches)
-sed -i '/^Source0:/a Patch9001:      pipewire-1.6.12-asha-backport.patch\nPatch9002:      pipewire-1.6.12-asha-upstream-ae08e4b.patch\nPatch9003:      pipewire-1.6.12-asha-set-sync.patch\nPatch9004:      pipewire-1.6.12-asha-render-delay.patch\nPatch9005:      pipewire-1.6.12-asha-leader-loss.patch' pipewire.spec
+sed -i '/^Source0:/a Patch9001:      pipewire-1.6.12-asha-backport.patch\nPatch9002:      pipewire-1.6.12-asha-upstream-ae08e4b.patch\nPatch9003:      pipewire-1.6.12-asha-set-sync.patch\nPatch9004:      pipewire-1.6.12-asha-render-delay.patch\nPatch9005:      pipewire-1.6.12-asha-leader-loss.patch\nPatch9006:      pipewire-1.6.12-asha-hw-volume.patch' pipewire.spec
 # mark the release so the packages are recognisable
 sed -i 's/^Release:\(\s*\)%{baserelease}/Release:\1%{baserelease}.99.asha/' pipewire.spec
 
@@ -345,9 +383,9 @@ systemctl --user restart pipewire pipewire-pulse wireplumber
 sudo systemctl restart bluetooth
 ```
 
-The optional trim (see 4) goes in the same way, as `Patch9006:` after the
-others (it still applies on top of the leader-loss patch, but we tested it only
-without it). To go back to the distribution packages: `sudo dnf distro-sync 'pipewire*'`.
+The optional trim (see 4) goes in the same way, as `Patch9007:` after the
+others (it applies on top of the other six, but we tested it only without the
+leader-loss and volume patches). To go back to the distribution packages: `sudo dnf distro-sync 'pipewire*'`.
 
 Note: a Fedora update of PipeWire replaces the patched packages; rebuild with
 the same steps (the patches may need refreshing for a newer version).
@@ -415,13 +453,14 @@ sudo systemctl enable --now asha-auto.service
 journalctl -u asha-auto -f      # watch what it does
 ```
 
-To add options (e.g. the channel map), use a drop-in:
+To add options, use a drop-in. With the rebuilt kernel module (step 3) add
+`--no-pre` (see "Helper service" above); `--channels` is optional:
 
 ```bash
 sudo systemctl edit asha-auto
 # [Service]
 # ExecStart=
-# ExecStart=/usr/bin/python3 /usr/local/sbin/asha-auto.py --quiet --channels 0-6,30-36
+# ExecStart=/usr/bin/python3 /usr/local/sbin/asha-auto.py --quiet --no-pre --channels 0-6,30-36
 ```
 
 Disable with `sudo systemctl disable --now asha-auto`.
@@ -551,6 +590,8 @@ and `journalctl --user -u wireplumber` for the corrections.
 * If the set leader's link is lost, the other side has a gap of about 2.4 s
   before it continues alone, and after the leader rejoins the two sides can
   sound out of step (see 4). Losing the other side is seamless.
+* The volume is saved per set leader: with a different side connecting first,
+  a different saved value is restored (see 6).
 * The rebuilt kernel module must be rebuilt for every kernel update.
 * The channel map for `--channels` is chosen by hand; `asha-auto` could pick the
   cleanest channels itself by watching the controller's own map for a while.
@@ -566,6 +607,7 @@ and `journalctl --user -u wireplumber` for the corrections.
 | PipeWire | binaural start and left/right drift on master (which replaced our `seq-sync` approach with position-based sequence numbers) | **merged** into master on 11 Dec 2026: merge request [!3234](https://gitlab.freedesktop.org/pipewire/pipewire/-/merge_requests/3234) (issue [#5644](https://gitlab.freedesktop.org/pipewire/pipewire/-/issues/5644)) |
 | PipeWire | ASHA RenderDelay (`Delay` of the transport) ignored: latency reported with a 125 ms default | **merged** into master on 11 Dec 2026: merge request [!3249](https://gitlab.freedesktop.org/pipewire/pipewire/-/merge_requests/3249) |
 | PipeWire | losing the set leader silences both sides | cochcoder's merge request [!3254](https://gitlab.freedesktop.org/pipewire/pipewire/-/merge_requests/3254), tested here, **merged** into master on 12 Dec 2026; the remaining 2.4 s gap is addressed by WirePlumber [!1009](https://gitlab.freedesktop.org/pipewire/wireplumber/-/merge_requests/1009) (open, needs WirePlumber master) |
+| PipeWire | desktop volume only in software, never remembered for ASHA | cochcoder's commits ddafa2f78, 244d368ba, 3fde1c214, already in master; backported and tested on 1.6.12 (see 6). Not reported yet: the saved volume depends on which side connected first |
 | Fedora | backport of upstream ASHA fixes to the 1.6.x package | [Red Hat Bugzilla 2597016](https://bugzilla.redhat.com/show_bug.cgi?id=2597016) (11 Dec 2026), assigned to the package maintainer |
 
 ## Reporting results
@@ -592,6 +634,7 @@ Please open an issue with:
 | `patches/pipewire-1.6.12-asha-set-sync.patch` | binaural start and shared rate correction (MR !3234) |
 | `patches/pipewire-1.6.12-asha-render-delay.patch` | use the device's RenderDelay for the reported latency (MR !3249) |
 | `patches/pipewire-1.6.12-asha-leader-loss.patch` | keep the surviving side running when the set leader is lost (MR !3254) |
+| `patches/pipewire-1.6.12-asha-hw-volume.patch` | desktop volume sets the devices' ASHA Volume and is remembered (master ddafa2f78, 244d368ba, 3fde1c214) |
 | `patches/pipewire-1.6.12-asha-set-sync-trim.patch` | optional: trim of the remaining left/right offset |
 | `patches/legacy/pipewire-1.6.12-asha-seq-sync-v10.patch` | earlier left/right synchronisation (superseded) |
 | `patches/linux-7.3-l2cap-le-credits-ident0.patch` | accept LE credits with identifier 0 |

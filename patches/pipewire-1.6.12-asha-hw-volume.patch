@@ -1,0 +1,82 @@
+bluez5: ASHA hardware volume (upstream ddafa2f78, 244d368ba, 3fde1c214)
+
+Backport to 1.6.12 of three PipeWire master commits by cochcoder:
+
+  ddafa2f78 bluez5: Add ASHA hardware volume support
+  244d368ba bluez5: Expose ASHA output routes
+  3fde1c214 bluez5: Use the ASHA profile index
+
+3fde1c214 is adapted: 1.6.12 has no A2DP auto profiles, so the ASHA
+case joins the OFF/AG case. Applies after the five asha patches.
+
+Without them, the desktop volume of an ASHA sink only scales the audio
+in software, the devices' ASHA Volume stays at its maximum (127), and
+WirePlumber saves no volume for ASHA (no output route), so every
+reconnection starts at 100%. With them, the volume sets the ASHA
+Volume of both devices (0-127, same value on both, 0 mutes) and is
+restored after a reconnection. Tested on Nucleus 7 + Nucleus 8 since
+12 Dec 2026. The volume is saved under the card of the set leader (the
+side that connected first), so each leader has its own saved value.
+
+Not included: e193583e8 (pulse: hide ASHA follower cards), which needs
+the pulse part of 31895fac3 that the backport does not have; cosmetic.
+
+diff --git a/spa/plugins/bluez5/bluez5-dbus.c b/spa/plugins/bluez5/bluez5-dbus.c
+index 493b607..ffea86b 100644
+--- a/spa/plugins/bluez5/bluez5-dbus.c
++++ b/spa/plugins/bluez5/bluez5-dbus.c
+@@ -264,7 +264,7 @@ static void codec_switch_destroy(struct spa_bt_codec_switch *sw);
+ #define DEFAULT_RECONNECT_PROFILES SPA_BT_PROFILE_NULL
+ #define DEFAULT_HW_VOLUME_PROFILES (SPA_BT_PROFILE_HEADSET_AUDIO_GATEWAY | SPA_BT_PROFILE_HEADSET_HEAD_UNIT | \
+ 					SPA_BT_PROFILE_A2DP_SOURCE | SPA_BT_PROFILE_A2DP_SINK | \
+-					SPA_BT_PROFILE_BAP_AUDIO)
++					SPA_BT_PROFILE_BAP_AUDIO | SPA_BT_PROFILE_ASHA_SINK)
+ 
+ #define BT_DEVICE_DISCONNECTED	0
+ #define BT_DEVICE_CONNECTED	1
+@@ -4747,6 +4747,8 @@ static int setup_asha_transport(struct spa_bt_remote_endpoint *remote_endpoint,
+ 
+ 	transport->volumes[SPA_BT_VOLUME_ID_TX].active = true;
+ 	transport->volumes[SPA_BT_VOLUME_ID_TX].volume = DEFAULT_TX_VOLUME;
++	transport->volumes[SPA_BT_VOLUME_ID_TX].hw_volume = SPA_BT_VOLUME_INVALID;
++	transport->volumes[SPA_BT_VOLUME_ID_TX].hw_volume_max = SPA_BT_VOLUME_ASHA_MAX;
+ 	transport->n_channels = 1;
+ 	transport->channels[0] = transport->asha_right_side ? SPA_AUDIO_CHANNEL_FR : SPA_AUDIO_CHANNEL_FL;
+ 
+diff --git a/spa/plugins/bluez5/bluez5-device.c b/spa/plugins/bluez5/bluez5-device.c
+index 83eae21..37ba7b7 100644
+--- a/spa/plugins/bluez5/bluez5-device.c
++++ b/spa/plugins/bluez5/bluez5-device.c
+@@ -1928,7 +1928,7 @@ static uint32_t profile_direction_mask(struct impl *this, uint32_t index, enum s
+ 		break;
+ 	case DEVICE_PROFILE_ASHA:
+ 		if (device->connected_profiles & SPA_BT_PROFILE_ASHA_SINK)
+-			have_input = true;
++			have_output = true;
+ 		break;
+ 	default:
+ 		break;
+@@ -1984,10 +1984,8 @@ static uint32_t get_index_from_profile(struct impl *this, uint32_t profile, enum
+ 	switch (profile) {
+ 	case DEVICE_PROFILE_OFF:
+ 	case DEVICE_PROFILE_AG:
+-		return (profile << 16);
+-
+ 	case DEVICE_PROFILE_ASHA:
+-		return (profile << 16) | (SPA_BLUETOOTH_AUDIO_CODEC_G722 & 0xffff);
++		return (profile << 16);
+ 
+ 	case DEVICE_PROFILE_A2DP:
+ 	case DEVICE_PROFILE_BAP:
+diff --git a/spa/plugins/bluez5/defs.h b/spa/plugins/bluez5/defs.h
+index b4d7d95..4f1760c 100644
+--- a/spa/plugins/bluez5/defs.h
++++ b/spa/plugins/bluez5/defs.h
+@@ -636,6 +636,7 @@ void spa_bt_sco_io_write_start(struct spa_bt_sco_io *io);
+ #define SPA_BT_VOLUME_INVALID	-1
+ #define SPA_BT_VOLUME_HS_MAX	15
+ #define SPA_BT_VOLUME_A2DP_MAX	127
++#define SPA_BT_VOLUME_ASHA_MAX	127
+ #define SPA_BT_VOLUME_BAP_MAX	255
+ 
+ enum spa_bt_transport_state {

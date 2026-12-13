@@ -14,8 +14,9 @@ about 2.4 s on the survivor while the set sink moves to it.
 
 With these five patches the ASHA code in media-sink.c is identical to
 master 7a6955a25. Not included: the ASHA feature commits ddafa2f78
-(hardware volume), 244d368ba (output routes), 3fde1c214 (profile index)
-and e193583e8 (hide follower cards in pulse).
+(hardware volume), 244d368ba (output routes), 3fde1c214 (profile index),
+which are in pipewire-1.6.12-asha-hw-volume.patch, and e193583e8 (hide
+follower cards in pulse).
 
 diff --git a/spa/plugins/bluez5/bluez5-device.c b/spa/plugins/bluez5/bluez5-device.c
 index 65e78da..83eae21 100644
