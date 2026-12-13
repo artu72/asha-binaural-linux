@@ -73,6 +73,7 @@ able to carry that over LE.
 | TP-Link UB500 (Realtek RTL8761BU, 27-byte LE ACL buffer) | **Unusable** with current kernels: each packet is split into 7 fragments; too slow, no audio or noise only. A pending kernel patch by Kyle Pepper ([patchwork 14926241](https://patchwork.kernel.org/project/bluetooth/patch/5a7311d6f4cc94931fd753e5fe0d54a2a65f631a.1793315289.git.cochcoder@proton.me/)) raises its LE MTU to 251; reported working with one device, binaural test pending |
 | Intel AX210 (LE ACL MTU 251) | **Works** |
 | Intel Wireless-AC 9560 (older notebook) | **Unreliable**: drops the link when connection parameters are updated while the device uses peripheral latency |
+| Intel Wireless-AC, USB `8087:0a2a` (Bluetooth 4.2, 27-byte LE ACL buffer, no Data Length Extension) | **Unsuitable** according to `asha-check.py` (tester report; not tried with devices) |
 
 **Start here:** check your adapter before anything else (no devices needed).
 The script works on its own, so there is no need to clone the repository; it
