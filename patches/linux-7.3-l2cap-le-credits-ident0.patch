@@ -1,7 +1,8 @@
 Bluetooth: L2CAP: Accept LE Flow Control Credit with identifier 0
 
-Upstream: bluetooth-next commit ebfbab77a6c2 (applied 8 Dec 2026)
-https://git.kernel.org/bluetooth/bluetooth-next/c/ebfbab77a6c2
+Upstream: bluetooth-next commit 215f422f72f0 (applied 8 Dec 2026; ebfbab77a6c2
+before a rebase of the tree)
+https://git.kernel.org/bluetooth/bluetooth-next/c/215f422f72f0
 
 Rebased on Linux 7.3.8 (net/bluetooth is not modified by Fedora).
 

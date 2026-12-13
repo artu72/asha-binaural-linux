@@ -138,7 +138,7 @@ and 8063/8063 in a 5-minute test), and there are no stalls.
 `patches/linux-7.3-l2cap-le-credits-ident0.patch` accepts identifier 0 for
 *LE Flow Control Credit* only, which has no response and does not need the
 identifier. It has been applied upstream to bluetooth-next
-([ebfbab77a6c2](https://git.kernel.org/bluetooth/bluetooth-next/c/ebfbab77a6c2));
+([215f422f72f0](https://git.kernel.org/bluetooth/bluetooth-next/c/215f422f72f0));
 the file in this repository is the same change rebased on Linux 7.3.
 
 ### 3. Overlapping connection events (two devices)
@@ -607,7 +607,7 @@ and `journalctl --user -u wireplumber` for the corrections.
 
 | Component | Issue | Where |
 |---|---|---|
-| Linux kernel | LE Flow Control Credit with identifier 0 dropped (stalls) | **applied** to bluetooth-next on 8 Dec 2026 as [ebfbab77a6c2](https://git.kernel.org/bluetooth/bluetooth-next/c/ebfbab77a6c2) ([PATCH v2](https://lore.kernel.org/linux-bluetooth/20261208-l2cap-le-credits-ident0-v2-1-780a8b035007@gmail.com/)); expected in a future mainline release, until then rebuild the module |
+| Linux kernel | LE Flow Control Credit with identifier 0 dropped (stalls) | **applied** to bluetooth-next on 8 Dec 2026 as [215f422f72f0](https://git.kernel.org/bluetooth/bluetooth-next/c/215f422f72f0) ([PATCH v2](https://lore.kernel.org/linux-bluetooth/20261208-l2cap-le-credits-ident0-v2-1-780a8b035007@gmail.com/)); expected in a future mainline release, until then rebuild the module |
 | Linux kernel | CE length 0 in LE Connection Update; no way for BlueZ to request a CE length | our [PATCH RFC v2](https://lore.kernel.org/linux-bluetooth/20261210-le-conn-ce-len-v2-1-a15b9d02a44d@gmail.com/) (10 Dec 2026) is withdrawn in favour of cochcoder's series, now [RFC v6](https://lore.kernel.org/linux-bluetooth/20261210215230.929887-1-cochcoder@proton.me/) (per-device CE length through mgmt), with our measurements. Under discussion: the maintainer is concerned about other devices sharing the controller; our keyboard/mouse test (see Troubleshooting) is in the thread |
 | BlueZ | `bluetoothd` crashes (use-after-free) when a connected ASHA device is blocked or removed | [PATCH BlueZ](https://lore.kernel.org/linux-bluetooth/20261210-asha-endpoint-unregister-v1-1-8245d288c045@gmail.com/) "asha: Unregister endpoint when removing device" (10 Dec 2026), **applied** to BlueZ master on 11 Dec 2026 as [4292e8c5b41b](https://git.kernel.org/pub/scm/bluetooth/bluez.git/commit/?id=4292e8c5b41b); expected in the next BlueZ release after 5.88 |
 | BlueZ | ASHA parameters requested at stream start and, in BlueZ master, 2M only after the audio channel opens (the first stream can fail on 1M); STOP sent after closing the audio channel; a pair needs a CE length | first-stream issue reported in the [!3234](https://gitlab.freedesktop.org/pipewire/pipewire/-/merge_requests/3234) thread (10 Dec 2026); cochcoder's RFC requests the ASHA parameters when the device is attached (11 Dec 2026), and its v2 (12 Dec 2026) also requests 2M at attach: tested here on Nucleus 7 + 8 ([results](https://lore.kernel.org/linux-bluetooth/c8445e62b121825ce8b051378453b14d4ecf90af.camel@gmail.com/)), harmless on the 1M-only Nucleus 7, but the devices ask for their own parameters again within 2-3 s, and the stored 1 s timeout makes reconnections fragile near the edge of range; the rest to be discussed; CE length depends on the kernel series |
