@@ -13,12 +13,15 @@
 #   - LE Audio support: CIS Central (unicast), Isochronous Broadcaster and
 #     Synchronized Receiver (Auracast). Information only, not part of the
 #     ASHA verdict; LE Audio also needs kernel, BlueZ and PipeWire support.
-# and prints a verdict. Needs `hcitool` (Fedora: bluez-deprecated).
+# and prints a verdict. Only read commands are sent; nothing is changed.
+# No extra packages: the commands go through Python's raw HCI socket (Linux).
+# If Python was built without Bluetooth support, `hcitool` is used instead
+# (Fedora: bluez-deprecated; Debian/Ubuntu: bluez).
 #
 # An ASHA audio packet is 161 bytes of SDU; on the air it is a 167-byte L2CAP
 # frame, sent every 20 ms per device. If the controller accepts only 27-byte
 # LE packets, every audio packet is split in 7 fragments and streaming fails.
-import os, re, subprocess, sys
+import errno, os, re, select, socket, struct, subprocess, sys, time
 
 HCI = sys.argv[1] if len(sys.argv) > 1 else "hci0"
 IDX = HCI.replace("hci", "")
@@ -42,14 +45,57 @@ VENDOR_NOTES = {
 }
 
 
-def cmd(ogf, ocf, *params):
-    """Send an HCI command with hcitool and return the return parameters (bytes)
-    of its Command Complete event, starting from the status byte."""
-    args = ["hcitool", "-i", HCI, "cmd", "0x%02x" % ogf, "0x%04x" % ocf] + list(params)
+SOCK = None                                      # raw HCI socket, opened in main()
+
+
+def open_hci():
+    """Open a raw HCI socket on the adapter that receives only Command Complete
+    and Command Status events. None if Python has no Bluetooth support."""
+    try:
+        s = socket.socket(socket.AF_BLUETOOTH, socket.SOCK_RAW, socket.BTPROTO_HCI)
+        # struct hci_filter: type mask (event packets), event mask, opcode (any)
+        s.setsockopt(socket.SOL_HCI, socket.HCI_FILTER,
+                     struct.pack("<IIIH2x", 1 << 0x04, (1 << 0x0e) | (1 << 0x0f), 0, 0))
+        s.bind((int(IDX),))
+        return s
+    except (AttributeError, ValueError, OSError):
+        return None
+
+
+def cmd(ogf, ocf):
+    """Send an HCI command without parameters and return the return parameters
+    (bytes) of its Command Complete event, starting from the status byte."""
+    if SOCK is None:
+        return cmd_hcitool(ogf, ocf)
+    op = (ogf << 10) | ocf
+    try:
+        SOCK.send(struct.pack("<BHB", 0x01, op, 0))
+    except OSError as e:
+        if e.errno == errno.ENETDOWN:
+            sys.exit("%s is down: turn Bluetooth on" % HCI)
+        return None
+    end = time.monotonic() + 2
+    while True:
+        left = end - time.monotonic()
+        if left <= 0 or not select.select([SOCK], [], [], left)[0]:
+            return None
+        p = SOCK.recv(260)
+        if len(p) < 7 or p[0] != 0x04:
+            continue
+        if p[1] == 0x0e and le16(p, 4) == op:            # Command Complete
+            return bytes(p[6:])
+        if p[1] == 0x0f and le16(p, 5) == op and p[3]:   # Command Status: failed
+            return bytes([p[3]])
+
+
+def cmd_hcitool(ogf, ocf):
+    """Same as cmd(), through hcitool."""
+    args = ["hcitool", "-i", HCI, "cmd", "0x%02x" % ogf, "0x%04x" % ocf]
     try:
         out = subprocess.run(args, capture_output=True, text=True, timeout=5).stdout
     except FileNotFoundError:
-        sys.exit("hcitool not found: install it (Fedora: sudo dnf install bluez-deprecated)")
+        sys.exit("This Python has no Bluetooth socket support and hcitool is not installed:\n"
+                 "install hcitool (Fedora: sudo dnf install bluez-deprecated; Debian/Ubuntu: bluez)")
     except subprocess.TimeoutExpired:
         return None
     lines = out.splitlines()
@@ -84,10 +130,12 @@ def modalias_id():
 
 
 def main():
+    global SOCK
     if os.geteuid() != 0:
         sys.exit("run as root: sudo python3 %s" % sys.argv[0])
     if not os.path.exists("/sys/class/bluetooth/%s" % HCI):
         sys.exit("%s not found (is Bluetooth on? rfkill?)" % HCI)
+    SOCK = open_hci()
 
     verdict = "ok"; notes = []
 

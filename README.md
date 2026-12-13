@@ -76,17 +76,25 @@ able to carry that over LE.
 | Intel Wireless-AC, USB `8087:0a2a` (Bluetooth 4.2, 27-byte LE ACL buffer, no Data Length Extension) | **Unsuitable** according to `asha-check.py` (tester report; not tried with devices) |
 
 **Start here:** check your adapter before anything else (no devices needed).
-The script works on its own, so there is no need to clone the repository; it
-needs `hcitool` (Fedora: `sudo dnf install bluez-deprecated`; part of the
-`bluez` package on Debian and Ubuntu):
+The script works on its own, so there is no need to clone the repository, and
+it needs nothing but Python (it talks to the adapter through Python's
+Bluetooth socket; only if your Python lacks Bluetooth support does it fall
+back to `hcitool`):
 
 ```bash
 wget https://raw.githubusercontent.com/artu72/asha-binaural-linux/main/asha-check.py
 sudo python3 asha-check.py          # or: asha-check.py hci1 for a second adapter
 ```
 
-It reads the LE buffer size, Data Length Extension and 2M PHY support and
-prints a verdict. Example on real hardware:
+It only sends read commands to the adapter and changes nothing. It reads the
+LE buffer size, Data Length Extension and 2M PHY support and prints a verdict.
+
+**Only Windows on that PC?** Boot it from a Linux live USB stick (for example
+Ubuntu, "Try Ubuntu"), connect to the internet and run the same two commands.
+Nothing is installed on the PC, and the result is valid for the adapter under
+Windows too: it is the same hardware.
+
+Example on real hardware:
 
 ```
 Adapter hci1
