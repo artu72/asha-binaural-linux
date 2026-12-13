@@ -10,6 +10,9 @@
 #   - LE ACL buffer size (how big an LE packet the host may hand to the controller)
 #   - LE Data Length Extension support and maximum link-layer payload
 #   - LE 2M PHY support
+#   - LE Audio support: CIS Central (unicast), Isochronous Broadcaster and
+#     Synchronized Receiver (Auracast). Information only, not part of the
+#     ASHA verdict; LE Audio also needs kernel, BlueZ and PipeWire support.
 # and prints a verdict. Needs `hcitool` (Fedora: bluez-deprecated).
 #
 # An ASHA audio packet is 161 bytes of SDU; on the air it is a 167-byte L2CAP
@@ -141,8 +144,12 @@ def main():
     if feat and feat[0] == 0 and len(feat) >= 3:
         f = int.from_bytes(feat[1:9], "little")
         dle = bool(f & (1 << 5)); phy2m = bool(f & (1 << 8))
+        yn = lambda bit: "yes" if f & (1 << bit) else "no"
         print("  Data Length Ext.:   %s" % ("yes" if dle else "no"))
         print("  LE 2M PHY:          %s" % ("yes" if phy2m else "no"))
+        print("  LE Audio unicast:   %s (CIS Central)" % yn(28))
+        print("  Auracast send:      %s (Isochronous Broadcaster)" % yn(30))
+        print("  Auracast receive:   %s (Synchronized Receiver)" % yn(31))
         if not dle:
             worse("bad"); notes.append("No LE Data Length Extension: link-layer payload "
                                        "limited to 27 bytes. Not usable for ASHA.")
@@ -166,8 +173,13 @@ def main():
     print("Verdict: %s" % label)
     for n in notes:
         print("  - " + n)
+    if feat and feat[0] == 0:
+        print("\nThe LE Audio and Auracast lines are what the controller supports; they are\n"
+              "not part of the verdict. LE Audio also needs kernel, BlueZ and PipeWire support.")
     print("\nNext: pair your devices and check that each one reaches ~50 packets/s with\n"
           "  sudo python3 asha-auto.py --no-apply")
+    print("\nPlease share this output, even without hearing devices (it builds the\n"
+          "adapter table): https://github.com/artu72/asha-binaural-linux/issues/1")
 
 
 if __name__ == "__main__":

@@ -97,7 +97,13 @@ Verdict: NOT SUITABLE
   - LE buffer of 27 bytes: each ASHA packet (167 bytes) is split in 7 fragments.
 ```
 
-An LE buffer of 251 bytes is good; 27 is not.
+An LE buffer of 251 bytes is good; 27 is not. The script also shows whether
+the controller supports LE Audio (CIS Central) and Auracast (Isochronous
+Broadcaster, Synchronized Receiver); those lines are not part of the verdict.
+
+**You can help without hearing devices:** paste the output of `asha-check.py`
+in [issue #1](https://github.com/artu72/asha-binaural-linux/issues/1), with the laptop model or the
+name of the card or dongle. The adapter table above grows from these reports.
 
 ---
 
@@ -613,7 +619,10 @@ and `journalctl --user -u wireplumber` for the corrections.
 
 ## Reporting results
 
-Please open an issue with:
+Adapter only (no hearing devices): paste the `asha-check.py` output in
+[issue #1](https://github.com/artu72/asha-binaural-linux/issues/1).
+
+With hearing devices, please open an issue with:
 
 * device make/model (left and right), one or two devices;
 * Bluetooth adapter (`lsusb`/`lspci`) and the output of `asha-check.py`;
@@ -625,7 +634,7 @@ Please open an issue with:
 
 | File | Purpose |
 |---|---|
-| `asha-check.py` | adapter suitability check (run first) |
+| `asha-check.py` | adapter suitability check (run first); also shows LE Audio support |
 | `asha-auto.py` | monitor + automatic radio parameters (service and diagnostics) |
 | `asha-auto.service` | systemd unit |
 | `asha-param.sh` | manual change of connection parameters / PHY |
