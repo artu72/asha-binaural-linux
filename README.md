@@ -70,8 +70,9 @@ able to carry that over LE.
 
 | Adapter | Result |
 |---|---|
-| TP-Link UB500 (Realtek RTL8761BU, 27-byte LE ACL buffer) | **Unusable** with current kernels: each packet is split into 7 fragments; too slow, no audio or noise only. A pending kernel patch by Kyle Pepper ([patchwork 14926241](https://patchwork.kernel.org/project/bluetooth/patch/5a7311d6f4cc94931fd753e5fe0d54a2a65f631a.1793315289.git.cochcoder@proton.me/)) raises its LE MTU to 251; reported working with one device, binaural test pending |
+| TP-Link UB500 (Realtek RTL8761BU, 27-byte LE ACL buffer) | **Unusable** with current kernels: each packet is split into 7 fragments; too slow, no audio or noise only. A pending kernel patch by Kyle Pepper ([patchwork 14926241](https://patchwork.kernel.org/project/bluetooth/patch/5a7311d6f4cc94931fd753e5fe0d54a2a65f631a.1793315289.git.cochcoder@proton.me/)) raises its LE MTU to 251; reported working with one device; our test with two devices (10 Dec 2026) gave badly distorted audio, also with a single Nucleus 7 |
 | Intel AX210 (LE ACL MTU 251) | **Works** |
+| Intel AX211, USB `8087:0033` (251-byte LE ACL buffer, Data Length Extension, 2M PHY) | **Suitable** according to `asha-check.py` (tester report; no audio test yet) |
 | Intel Wireless-AC 9560 (older notebook) | **Unreliable**: drops the link when connection parameters are updated while the device uses peripheral latency |
 | Intel Wireless-AC, USB `8087:0a2a` (Bluetooth 4.2, 27-byte LE ACL buffer, no Data Length Extension) | **Unsuitable** according to `asha-check.py` (tester report; not tried with devices) |
 
@@ -564,6 +565,14 @@ and `journalctl --user -u wireplumber` for the corrections.
   Older versions of `asha-auto.py` could cause this by sending a raw HCI
   command while the kernel was connecting the second device (fixed: it now
   waits for the connection setup to finish).
+* **`asha-auto.py` shows `TX 0` and the link is stable**: the device is
+  connected, but no audio is being sent to it (the script only watches, it does
+  not play anything). Check that `Experimental = true` is set in
+  `/etc/bluetooth/main.conf` (then `sudo systemctl restart bluetooth`):
+  `busctl tree org.bluez | grep asha` must print a line ending in `/asha` for
+  each connected device. Then select the device as the sound output (desktop
+  sound settings or `wpctl set-default`) and play something: `TX` should go to
+  about 50.
 * **One side at ~25 packets/s**: check that the CE length is applied
   (`le_conn_ce_len`, or `asha-auto` logging "requested ... CE 3.75 ms"). Also
   check for other LE devices on the same adapter (`hcitool con`), see below.
