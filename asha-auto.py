@@ -140,6 +140,8 @@ stream_start = {}                            # handle -> start time of current s
 applied = set()                              # handles our parameters were sent to
 waiting = set()                              # stream started, waiting for BlueZ's update
 pending = set()                              # our update sent, waiting for confirmation
+sup_tries = collections.Counter()            # handle -> retries after our update was superseded (this stream)
+SUP_MAX = 2
 queue = []                                   # handles to update now
 last_seq = {}                                # handle -> last ASHA sequence number sent
 ours_now = set()                             # handles currently running our parameters
@@ -388,7 +390,7 @@ def handle_event(d):
             % (names.get(h, "?"), h, d[5], DISC_REASONS.get(d[5], "see Bluetooth Core spec, Vol 1 Part F")))
         params.pop(h, None); last_tx.pop(h, None); stream_start.pop(h, None); applied.discard(h)
         waiting.discard(h); pending.discard(h); last_seq.pop(h, None)
-        ours_now.discard(h); pre_due.pop(h, None); pre_hist.pop(h, None)
+        ours_now.discard(h); pre_due.pop(h, None); pre_hist.pop(h, None); sup_tries.pop(h, None)
     elif code == 0x3e and len(d) >= 3:
         sub = d[2]
         if sub == 0x03 and len(d) >= 12:                    # LE Connection Update Complete
@@ -396,22 +398,37 @@ def handle_event(d):
             iv, lat, to = struct.unpack("<HHH", d[6:12])
             if st == 0:
                 params[h] = (iv * 1.25, lat, to * 10)
-                who = "ours" if h in pending else "BlueZ/device"
+                iv_u = round(args.interval / 1.25); ce_u = round(args.ce / 0.625)
+                # While our update is pending, a completion with another interval
+                # is not ours: the device's own request (e.g. its idle parameters,
+                # asked just as a stream starts) completed in its place.
+                mine = h in pending and iv == iv_u
+                superseded = h in pending and not mine
+                who = "ours" if mine else ("BlueZ/device, ours was pending" if superseded else "BlueZ/device")
                 log("%s(%d): now %.2f ms, latency %d, timeout %d ms (%s)"
                     % (names.get(h, "?"), h, iv * 1.25, lat, to * 10, who))
-                iv_u = round(args.interval / 1.25); ce_u = round(args.ce / 0.625)
-                if h in pending:
+                if mine:
                     pending.discard(h); ours_now.add(h)
-                elif ce_u and last_cmd.get(h) == (iv_u, iv_u, args.latency, args.timeout // 10, ce_u, ce_u):
+                elif not superseded and iv == iv_u and ce_u \
+                        and last_cmd.get(h) == (iv_u, iv_u, args.latency, args.timeout // 10, ce_u, ce_u):
                     ours_now.add(h); waiting.discard(h)      # BlueZ's update already had our CE
                     if h in last_tx and time.monotonic() - last_tx[h] < IDLE_GAP:
                         applied.add(h)
                     log("%s(%d): BlueZ/kernel update already has CE %.2f ms: nothing to send"
                         % (names.get(h, "?"), h, args.ce))
                 else:
-                    ours_now.discard(h)
+                    ours_now.discard(h); pending.discard(h)
                     streaming = h in last_tx and time.monotonic() - last_tx[h] < IDLE_GAP
-                    if streaming and h in waiting and not args.no_apply:
+                    if streaming and superseded and not args.no_apply:
+                        if sup_tries[h] < SUP_MAX:
+                            sup_tries[h] += 1
+                            log("%s(%d): our update was superseded, retrying (attempt %d/%d)"
+                                % (names.get(h, "?"), h, sup_tries[h], SUP_MAX))
+                            waiting.discard(h); applied.discard(h); queue.append(h)
+                        else:
+                            log("%s(%d): our update was superseded again, leaving it to the watchdog"
+                                % (names.get(h, "?"), h))
+                    elif streaming and h in waiting and not args.no_apply:
                         waiting.discard(h); applied.discard(h); queue.append(h)
                     elif not streaming:
                         waiting.discard(h)
@@ -463,6 +480,7 @@ try:
                             last_seq[h] = d[10]
                         if h not in last_tx or now - last_tx[h] >= IDLE_GAP:
                             stream_start[h] = now; pre_hist.pop(h, None); pre_due.pop(h, None)
+                            sup_tries.pop(h, None)
                             if not any(now - t < IDLE_GAP for k, t in last_tx.items() if k != h):
                                 wd_attempts = 0      # first side of a new stream
                             if h in ours_now:
