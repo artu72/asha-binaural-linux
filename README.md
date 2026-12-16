@@ -33,6 +33,13 @@ make binaural streaming work.
 > the published ASHA specification. The worst case is that audio from the PC
 > does not work.
 
+> **AI disclosure:** this project was developed with the help of an AI
+> assistant (Claude, by Anthropic), which helped analyse the captures and write
+> the scripts, patches and documentation. Every change was tested on real
+> devices (Nucleus 7 + Nucleus 8), by listening and with Bluetooth captures,
+> before being published. The patches sent upstream went through the
+> maintainers' normal review. Commits carry a `Co-Authored-By: Claude` trailer.
+
 ---
 
 ## Tested setup
