@@ -616,6 +616,13 @@ and `journalctl --user -u wireplumber` for the corrections.
   sound out of step (see 4). Losing the other side is seamless.
 * The volume is saved per set leader: with a different side connecting first,
   a different saved value is restored (see 6).
+* With only one device connected, it plays only its own channel of a stereo
+  stream (left or right), not a mix of both: sounds panned to the other side
+  are missing. Android mixes both channels into the remaining side. This comes
+  from upstream PipeWire master, so the patches here have it too (plain 1.6.12
+  mixes correctly). Seen with one of our two devices connected; from the code,
+  a single device without a partner is affected too. Reported as PipeWire
+  issue [#5660](https://gitlab.freedesktop.org/pipewire/pipewire/-/issues/5660).
 * The rebuilt kernel module must be rebuilt for every kernel update.
 * The channel map for `--channels` is chosen by hand; `asha-auto` could pick the
   cleanest channels itself by watching the controller's own map for a while.
