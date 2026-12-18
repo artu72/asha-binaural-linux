@@ -181,9 +181,18 @@ def main():
         print("  LE ACL buffer:      %d bytes x %d packets" % (le_len, le_num))
         if le_len < ASHA_FRAME:
             frags = -(-ASHA_FRAME // le_len)
-            worse("bad")
-            notes.append("LE buffer of %d bytes: each ASHA packet (%d bytes) is split in %d "
-                         "fragments. Not usable for ASHA." % (le_len, ASHA_FRAME, frags))
+            if frags == 2:
+                # Only 27-byte buffers (7 fragments) have been tried and failed;
+                # 2 fragments cannot be ruled out without a test with devices.
+                worse("warn")
+                notes.append("LE buffer of %d bytes: each ASHA packet (%d bytes) is split in 2 "
+                             "fragments. Not tested with ASHA devices yet: it may work (only "
+                             "27-byte buffers, 7 fragments, are known to fail)."
+                             % (le_len, ASHA_FRAME))
+            else:
+                worse("bad")
+                notes.append("LE buffer of %d bytes: each ASHA packet (%d bytes) is split in %d "
+                             "fragments. Not usable for ASHA." % (le_len, ASHA_FRAME, frags))
         elif le_num < 3:
             worse("warn"); notes.append("Only %d LE buffers: may be tight with two devices." % le_num)
 

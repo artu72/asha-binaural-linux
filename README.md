@@ -82,6 +82,7 @@ able to carry that over LE.
 | Intel AX211, USB `8087:0033` (251-byte LE ACL buffer, Data Length Extension, 2M PHY) | **Suitable** according to `asha-check.py` (tester report; no audio test yet) |
 | Intel Wireless-AC 9560 (older notebook) | **Unreliable**: drops the link when connection parameters are updated while the device uses peripheral latency |
 | Intel Wireless-AC, USB `8087:0a2a` (Bluetooth 4.2, 27-byte LE ACL buffer, no Data Length Extension) | **Unsuitable** according to `asha-check.py` (tester report; not tried with devices) |
+| Realtek, USB `0bda:c123` (ThinkPad E14 Gen 3 AMD; 135-byte LE ACL buffer, Data Length Extension, 2M PHY) | **Untested**: each packet is split into 2 fragments, a case nobody has tried with devices yet; `asha-check.py` says "usable with caveats" (tester report) |
 
 **Start here:** check your adapter before anything else (no devices needed).
 The script works on its own, so there is no need to clone the repository, and
@@ -113,7 +114,9 @@ Verdict: NOT SUITABLE
   - LE buffer of 27 bytes: each ASHA packet (167 bytes) is split in 7 fragments.
 ```
 
-An LE buffer of 251 bytes is good; 27 is not. The script also shows whether
+An LE buffer of 251 bytes is good; 27 is not. Between 84 and 166 bytes each
+packet is split into 2 fragments: not tested with devices yet, so the script
+says "usable with caveats". The script also shows whether
 the controller supports LE Audio (CIS Central) and Auracast (Isochronous
 Broadcaster, Synchronized Receiver); those lines are not part of the verdict.
 
