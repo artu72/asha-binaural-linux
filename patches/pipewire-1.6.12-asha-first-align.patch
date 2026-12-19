@@ -1,0 +1,55 @@
+bluez5: media-sink: line up the first ASHA buffer with the packet grid (MR !3281)
+
+Applies on top of pipewire-1.6.12-asha-hw-volume.patch. Same change as
+PipeWire merge request !3281 (opened 19 Dec 2026, not merged yet):
+https://gitlab.freedesktop.org/pipewire/pipewire/-/merge_requests/3281
+
+flush_data() lines a buffer up with the packet grid of the shared
+source timeline only when its sample position differs from
+sample_count, which is not reset at start. On a new node (after a
+reconnection) both are 0, so the first buffer is never lined up. When
+both transports start in the same graph cycle and the joining side's
+anchor is a few samples before the peer's origin (28 with Nucleus 7 +
+8), set_asha_timer() drops nothing and the joining side sends its
+packets off the grid: seqnum k carries audio from 320*k + 292, 18.25 ms
+later than the other side, for the whole stream. This forces the
+alignment once per start.
+
+Measured with the adapter power-cycled before each stream: 6 of 20
+streams offset by 18.2-18.3 ms without it, 0 of 33 with it.
+
+diff --git a/spa/plugins/bluez5/media-sink.c b/spa/plugins/bluez5/media-sink.c
+index 6a53aa2..5312109 100644
+--- a/spa/plugins/bluez5/media-sink.c
++++ b/spa/plugins/bluez5/media-sink.c
+@@ -158,6 +158,10 @@ struct spa_bt_asha {
+ 	 * its position on the shared source timeline, not necessarily 0. */
+ 	bool joined;
+ 	bool first_packet_pending;
++	/* The first buffer after start must be lined up with the packet grid of
++	 * the shared timeline (once the peer's origin is known), even when its
++	 * sample count happens to match sample_count, as on a new node. */
++	bool align_pending;
+ 	uint64_t next_time;
+ 
+ 	uint64_t blocked_since;
+@@ -1112,8 +1116,10 @@ again:
+ 
+ 		if (is_asha && b->asha_positioned) {
+ 			uint64_t samples = b->asha_samples + port->ready_offset / port->frame_size;
+-			if (samples != this->sample_count + this->tmp_buffer_used / port->frame_size) {
++			if ((this->asha->align_pending && this->asha->set_timer) ||
++					samples != this->sample_count + this->tmp_buffer_used / port->frame_size) {
+ 				/* A graph gap cannot complete a packet with old partial PCM. */
++				this->asha->align_pending = false;
+ 				this->tmp_buffer_used = 0;
+ 				this->sample_count = samples;
+ 				if (this->asha->source_epoch_valid) {
+@@ -1951,6 +1957,7 @@ static int do_start_transport(struct spa_loop *loop, bool async, uint32_t seq,
+ 		asha->source_epoch_valid = false;
+ 		asha->joined = false;
+ 		asha->first_packet_pending = true;
++		asha->align_pending = true;
+ 		asha_reset_rate(this);
+ 		asha->backlog = 0;
+ 		asha->blocked = false;

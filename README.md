@@ -12,7 +12,7 @@ well once a few PipeWire fixes are in place. With **two** devices (left + right)
 it did not work in practice: one side received only half of the audio packets,
 a side could stall for good, and even when both sides received everything, left
 and right drifted out of sync. This repository documents why, and provides the
-fixes (two kernel patches, six PipeWire patches) and a small helper service that
+fixes (two kernel patches, seven PipeWire patches) and a small helper service that
 make binaural streaming work.
 
 > **Status: experimental.** Tested on one setup (see below), by a bilateral
@@ -50,7 +50,7 @@ make binaural streaming work.
 | OS | Fedora 45, kernel 7.3.9, Secure Boot enabled |
 | Kernel Bluetooth | `bluetooth.ko` rebuilt with the two patches in `patches/` (signed for Secure Boot) |
 | BlueZ | 5.88, `Experimental = true`. The results below were measured with the unmodified Fedora package. Since 10 Dec 2026 we run it with our crash fix (see Upstream status), which does not touch streaming, and since 12 Dec with the ASHA code of BlueZ master backported, to test cochcoder's RFC. Neither is required |
-| PipeWire | 1.6.12 + the six patches in `patches/` (backport, ASHA code of master, MR !3234, MR !3249, MR !3254, hardware volume) |
+| PipeWire | 1.6.12 + the seven patches in `patches/` (backport, ASHA code of master, MR !3234, MR !3249, MR !3254, hardware volume, MR !3281) |
 | Bluetooth adapter | Intel AX210 (PCIe/M.2, USB `8087:0032`) |
 
 Result: both sides at the full 50 packets/s, no stalls, both sides start
@@ -229,6 +229,17 @@ both sides always started together with the MR. With master the second side
 was 5.1 s late in 3 of 4 starts. The left/right offset stayed within ±0.4 ms
 with the MR; with master it drifted to about 5 ms.
 
+One more offset was left, in the first stream after the devices reconnect.
+When both sides start in the same graph cycle, the joining side's first buffer
+could miss its alignment to the packet grid. Its packets then carried audio
+18.25 ms later than the other side's packets with the same sequence number,
+for the whole stream, and the two sides sounded out of step. With the adapter
+power-cycled before each stream this hit 6 of 20 streams.
+`patches/pipewire-1.6.12-asha-first-align.patch`
+([MR !3281](https://gitlab.freedesktop.org/pipewire/pipewire/-/merge_requests/3281),
+open) forces that alignment once per start: 0 of 33 streams were offset with it.
+Master has the same code, so it needs the fix too.
+
 `patches/pipewire-1.6.12-asha-set-sync-trim.patch` (optional, a third commit
 that is not in the MR) also trims a remaining offset by adjusting the two
 resamplers. In all our tests the shared rate correction kept the offset below
@@ -303,9 +314,10 @@ device that connected first). Each leader has its own saved value, so after a
 change with one side as leader, the old value comes back the next time the
 other side connects first.
 
-PipeWire master from 12 Dec 2026 on (commit 7a6955a or later) contains all the
-PipeWire changes in sections 4–6; the patches in `patches/` are only needed for
-the 1.6.x releases (the optional trim is not upstream).
+PipeWire master from 12 Dec 2026 on (commit 7a6955a or later) contains the
+PipeWire changes in sections 4–6, except the first-buffer alignment of MR !3281
+(open); the other patches in `patches/` are only needed for the 1.6.x releases
+(the optional trim is not upstream).
 
 ### 7. Helper service: `asha-auto`
 
@@ -391,11 +403,12 @@ cp patches/pipewire-1.6.12-asha-backport.patch \
    patches/pipewire-1.6.12-asha-set-sync.patch \
    patches/pipewire-1.6.12-asha-render-delay.patch \
    patches/pipewire-1.6.12-asha-leader-loss.patch \
-   patches/pipewire-1.6.12-asha-hw-volume.patch ~/rpmbuild/SOURCES/
+   patches/pipewire-1.6.12-asha-hw-volume.patch \
+   patches/pipewire-1.6.12-asha-first-align.patch ~/rpmbuild/SOURCES/
 
 cd ~/rpmbuild/SPECS
 # add the patches after each Source0 line (the spec has two branches)
-sed -i '/^Source0:/a Patch9001:      pipewire-1.6.12-asha-backport.patch\nPatch9002:      pipewire-1.6.12-asha-upstream-ae08e4b.patch\nPatch9003:      pipewire-1.6.12-asha-set-sync.patch\nPatch9004:      pipewire-1.6.12-asha-render-delay.patch\nPatch9005:      pipewire-1.6.12-asha-leader-loss.patch\nPatch9006:      pipewire-1.6.12-asha-hw-volume.patch' pipewire.spec
+sed -i '/^Source0:/a Patch9001:      pipewire-1.6.12-asha-backport.patch\nPatch9002:      pipewire-1.6.12-asha-upstream-ae08e4b.patch\nPatch9003:      pipewire-1.6.12-asha-set-sync.patch\nPatch9004:      pipewire-1.6.12-asha-render-delay.patch\nPatch9005:      pipewire-1.6.12-asha-leader-loss.patch\nPatch9006:      pipewire-1.6.12-asha-hw-volume.patch\nPatch9007:      pipewire-1.6.12-asha-first-align.patch' pipewire.spec
 # mark the release so the packages are recognisable
 sed -i 's/^Release:\(\s*\)%{baserelease}/Release:\1%{baserelease}.99.asha/' pipewire.spec
 
@@ -409,9 +422,9 @@ systemctl --user restart pipewire pipewire-pulse wireplumber
 sudo systemctl restart bluetooth
 ```
 
-The optional trim (see 4) goes in the same way, as `Patch9007:` after the
-others (it applies on top of the other six, but we tested it only without the
-leader-loss and volume patches). To go back to the distribution packages: `sudo dnf distro-sync 'pipewire*'`.
+The optional trim (see 4) goes in the same way, as `Patch9008:` after the
+others (it applies on top of the other seven, but we tested it only without the
+leader-loss, volume and first-align patches). To go back to the distribution packages: `sudo dnf distro-sync 'pipewire*'`.
 
 Note: a Fedora update of PipeWire replaces the patched packages; rebuild with
 the same steps (the patches may need refreshing for a newer version).
@@ -647,6 +660,7 @@ and `journalctl --user -u wireplumber` for the corrections.
 | BlueZ | ASHA parameters requested at stream start and, in BlueZ master, 2M only after the audio channel opens (the first stream can fail on 1M); STOP sent after closing the audio channel; a pair needs a CE length | first-stream issue reported in the [!3234](https://gitlab.freedesktop.org/pipewire/pipewire/-/merge_requests/3234) thread (10 Dec 2026); cochcoder's RFC requests the ASHA parameters when the device is attached (11 Dec 2026), and its v2 (12 Dec 2026) also requests 2M at attach: tested here on Nucleus 7 + 8 ([results](https://lore.kernel.org/linux-bluetooth/c8445e62b121825ce8b051378453b14d4ecf90af.camel@gmail.com/)), harmless on the 1M-only Nucleus 7, but the devices ask for their own parameters again within 2-3 s, and the stored 1 s timeout makes reconnections fragile near the edge of range; the rest to be discussed; CE length depends on the kernel series |
 | PipeWire | binaural start and left/right drift on master (which replaced our `seq-sync` approach with position-based sequence numbers) | **merged** into master on 11 Dec 2026: merge request [!3234](https://gitlab.freedesktop.org/pipewire/pipewire/-/merge_requests/3234) (issue [#5644](https://gitlab.freedesktop.org/pipewire/pipewire/-/issues/5644)) |
 | PipeWire | ASHA RenderDelay (`Delay` of the transport) ignored: latency reported with a 125 ms default | **merged** into master on 11 Dec 2026: merge request [!3249](https://gitlab.freedesktop.org/pipewire/pipewire/-/merge_requests/3249) |
+| PipeWire | 18.25 ms left/right offset in the first stream after a reconnection, when both sides start in the same graph cycle | our merge request [!3281](https://gitlab.freedesktop.org/pipewire/pipewire/-/merge_requests/3281) (19 Dec 2026), open |
 | PipeWire | losing the set leader silences both sides | cochcoder's merge request [!3254](https://gitlab.freedesktop.org/pipewire/pipewire/-/merge_requests/3254), tested here, **merged** into master on 12 Dec 2026; the remaining 2.4 s gap is addressed by WirePlumber [!1009](https://gitlab.freedesktop.org/pipewire/wireplumber/-/merge_requests/1009) (open, needs WirePlumber master) |
 | PipeWire | desktop volume only in software, never remembered for ASHA | cochcoder's commits ddafa2f78, 244d368ba, 3fde1c214, already in master; backported and tested on 1.6.12 (see 6). Not reported yet: the saved volume depends on which side connected first |
 | Fedora | backport of upstream ASHA fixes to the 1.6.x package | [Red Hat Bugzilla 2597016](https://bugzilla.redhat.com/show_bug.cgi?id=2597016) (11 Dec 2026), assigned to the package maintainer |
@@ -679,6 +693,7 @@ With hearing devices, please open an issue with:
 | `patches/pipewire-1.6.12-asha-render-delay.patch` | use the device's RenderDelay for the reported latency (MR !3249) |
 | `patches/pipewire-1.6.12-asha-leader-loss.patch` | keep the surviving side running when the set leader is lost (MR !3254) |
 | `patches/pipewire-1.6.12-asha-hw-volume.patch` | desktop volume sets the devices' ASHA Volume and is remembered (master ddafa2f78, 244d368ba, 3fde1c214) |
+| `patches/pipewire-1.6.12-asha-first-align.patch` | line up the first buffer with the packet grid, fixes an 18.25 ms offset after a reconnection (MR !3281) |
 | `patches/pipewire-1.6.12-asha-set-sync-trim.patch` | optional: trim of the remaining left/right offset |
 | `patches/legacy/pipewire-1.6.12-asha-seq-sync-v10.patch` | earlier left/right synchronisation (superseded) |
 | `patches/linux-7.3-l2cap-le-credits-ident0.patch` | accept LE credits with identifier 0 |
