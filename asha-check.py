@@ -42,8 +42,10 @@ KNOWN = {
     "8087:0032": ("ok", "Intel AX210: tested, works with two devices (with asha-auto)."),
     "8087:0aaa": ("warn", "Intel 9560/9462: link drops when connection parameters are "
                           "updated while the device uses peripheral latency (tested)."),
-    "2357:0604": ("bad", "TP-Link UB500 (RTL8761BU): 27-byte LE buffer; kernel patch "
-                         "under discussion on linux-bluetooth."),
+    "2357:0604": ("bad", "TP-Link UB500 (RTL8761BU): 27-byte LE buffer, no audio with current "
+                         "kernels. With a pending kernel patch (LE MTU 251, see the README) one "
+                         "device is clean and two work with dropouts; reading the buffer size, as "
+                         "this script does, undoes the patch until the adapter is powered off and on."),
 }
 # MediaTek chip from the USB ID, as listed in the kernel's btusb device table
 # (Linux 7.3). Many MediaTek adapters match there by vendor only (0e8d), so
