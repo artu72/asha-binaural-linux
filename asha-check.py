@@ -3,7 +3,12 @@
 # Copyright (C) 2026 the asha-binaural-linux contributors
 # asha-check.py - check whether a Bluetooth adapter is suitable for ASHA streaming.
 #
-# Usage:  sudo python3 asha-check.py [hciN]      (default hci0)
+# Usage:  sudo python3 asha-check.py [hciN] [--force]      (default hci0)
+#
+# Run it with nothing connected to the adapter: the buffer-size reads make the
+# kernel reset its count of free controller buffers (hci_cc_*read_buffer_size*),
+# which can disturb audio playing on that adapter, and they undo a host-side
+# LE MTU override such as the TP-Link UB500 patch. --force skips that check.
 #
 # Reads from the controller (no devices needed):
 #   - manufacturer, HCI version, USB/PCI ID
@@ -23,7 +28,9 @@
 # LE packets, every audio packet is split in 7 fragments and streaming fails.
 import errno, os, re, select, socket, struct, subprocess, sys, time
 
-HCI = sys.argv[1] if len(sys.argv) > 1 else "hci0"
+ARGS = [a for a in sys.argv[1:] if not a.startswith("-")]
+FORCE = "--force" in sys.argv[1:]
+HCI = ARGS[0] if ARGS else "hci0"
 IDX = HCI.replace("hci", "")
 ASHA_FRAME = 167
 
@@ -163,10 +170,17 @@ def modalias_id():
 
 def main():
     global SOCK
-    if os.geteuid() != 0:
-        sys.exit("run as root: sudo python3 %s" % sys.argv[0])
     if not os.path.exists("/sys/class/bluetooth/%s" % HCI):
         sys.exit("%s not found (is Bluetooth on? rfkill?)" % HCI)
+    conns = [c for c in os.listdir("/sys/class/bluetooth") if c.startswith(HCI + ":")]
+    if conns and not FORCE:
+        sys.exit("%s has %d active connection(s). This check reads the controller's buffer\n"
+                 "sizes, and the kernel then resets its count of free buffers: that can disturb\n"
+                 "audio playing on this adapter. Switch the hearing devices (or headphones) off\n"
+                 "or disconnect them, then run it again. If only a mouse or keyboard is\n"
+                 "connected and nothing is playing, add --force." % (HCI, len(conns)))
+    if os.geteuid() != 0:
+        sys.exit("run as root: sudo python3 %s" % sys.argv[0])
     SOCK = open_hci()
 
     verdict = "ok"; notes = []

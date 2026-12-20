@@ -97,8 +97,13 @@ wget https://raw.githubusercontent.com/artu72/asha-binaural-linux/main/asha-chec
 sudo python3 asha-check.py          # or: asha-check.py hci1 for a second adapter
 ```
 
-It only sends read commands to the adapter and changes nothing. It reads the
+It only sends read commands and changes nothing on the adapter. It reads the
 LE buffer size, Data Length Extension and 2M PHY support and prints a verdict.
+Run it with nothing connected to that adapter (hearing devices or headphones
+switched off): when the buffer sizes are read, the kernel resets its count of
+free controller buffers, which can disturb audio that is playing. The script
+stops if a device is connected; if only a mouse or keyboard is connected and
+nothing is playing, add `--force`.
 
 **Only Windows on that PC?** Boot it from a Linux live USB stick (for example
 Ubuntu, "Try Ubuntu"), connect to the internet and run the same two commands.
