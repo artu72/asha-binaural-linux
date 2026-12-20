@@ -75,16 +75,19 @@ ASHA) are exactly the "two devices" case this project is about.
 ASHA sends a 161-byte audio packet every 20 ms per device. The adapter must be
 able to carry that over LE.
 
-| Adapter | Result |
-|---|---|
-| TP-Link UB500 (Realtek RTL8761BU, 27-byte LE ACL buffer) | **Unusable** with current kernels: each packet is split into 7 fragments; too slow, no audio or noise only. A pending kernel patch by Kyle Pepper ([patchwork 14926241](https://patchwork.kernel.org/project/bluetooth/patch/5a7311d6f4cc94931fd753e5fe0d54a2a65f631a.1793315289.git.cochcoder@proton.me/)) raises its LE MTU to 251; reported working with one device; our test with two devices (10 Dec 2026) gave badly distorted audio, also with a single Nucleus 7 |
-| Intel AX210 (LE ACL MTU 251) | **Works** |
-| Intel AX211, USB `8087:0033` (251-byte LE ACL buffer, Data Length Extension, 2M PHY) | **Suitable** according to `asha-check.py` (tester report; no audio test yet) |
-| Intel AX201, USB `8087:0026` (Intel NUC10i7FNH; 251-byte LE ACL buffer × 3, Data Length Extension, 2M PHY) | **Suitable** according to `asha-check.py` (tester report; not tried with devices). It has 3 LE buffers, the AX210 has 6 |
-| Intel Wireless-AC 9560 (older notebook) | **Unreliable**: drops the link when connection parameters are updated while the device uses peripheral latency |
-| Intel Wireless-AC, USB `8087:0a2a` (Bluetooth 4.2, 27-byte LE ACL buffer, no Data Length Extension) | **Unsuitable** according to `asha-check.py` (two tester reports; not tried with devices) |
-| Realtek, USB `0bda:c123` (ThinkPad E14 Gen 3 AMD; 135-byte LE ACL buffer, Data Length Extension, 2M PHY) | **Untested**: each packet is split into 2 fragments, a case nobody has tried with devices yet; `asha-check.py` says "usable with caveats" (tester report) |
-| MediaTek MT7921, USB `0e8d:0608` (251-byte LE ACL buffer, Data Length Extension, 2M PHY) | **Usable with caveats** according to `asha-check.py` (tester report; not tried with devices). The caveat comes from an MT7922, which needed an explicit LE Set Data Length request; not known whether the MT7921 needs it too |
+| Adapter | USB ID | Result |
+|---|---|---|
+| TP-Link UB500 (Realtek RTL8761BU, 27-byte LE ACL buffer) | `2357:0604` | **Unusable** with current kernels: each packet is split into 7 fragments; no audio or noise only. A pending kernel patch by Kyle Pepper ([v6](https://lore.kernel.org/linux-bluetooth/20261220002447.835582-1-cochcoder@proton.me/)) raises its LE MTU to 251 on firmware 0xdfc6d922 and 0x09a98a6b. Our test of v6 (20 Dec 2026): a single Nucleus 7 sounds clean; with Nucleus 7 + Nucleus 8 both connect, but about 3% and 10% of the packets are dropped (frequent short gaps). The author reports clean audio with two Nucleus 8. Reading the buffer size (e.g. with `asha-check.py`) undoes the patch until the adapter is powered off and on |
+| Intel AX210 (LE ACL MTU 251) | `8087:0032` | **Works** |
+| Intel AX211 (251-byte LE ACL buffer, Data Length Extension, 2M PHY) | `8087:0033` | **Suitable** according to `asha-check.py` (tester report; no audio test yet) |
+| Intel AX201 (Intel NUC10i7FNH; 251-byte LE ACL buffer × 3, Data Length Extension, 2M PHY) | `8087:0026` | **Suitable** according to `asha-check.py` (tester report; not tried with devices). It has 3 LE buffers, the AX210 has 6 |
+| Intel Wireless-AC 9560 (older notebook) | `8087:0aaa` | **Unreliable**: drops the link when connection parameters are updated while the device uses peripheral latency |
+| Intel Wireless-AC (Bluetooth 4.2, 27-byte LE ACL buffer, no Data Length Extension) | `8087:0a2a` | **Unsuitable** according to `asha-check.py` (two tester reports; not tried with devices) |
+| Realtek (ThinkPad E14 Gen 3 AMD; 135-byte LE ACL buffer, Data Length Extension, 2M PHY) | `0bda:c123` | **Untested**: each packet is split into 2 fragments, a case nobody has tried with devices yet; `asha-check.py` says "usable with caveats" (tester report) |
+| MediaTek MT7921 (251-byte LE ACL buffer, Data Length Extension, 2M PHY) | `0e8d:0608` | **Usable with caveats** according to `asha-check.py` (tester report; not tried with devices). The caveat comes from an MT7922, which needed an explicit LE Set Data Length request; not known whether the MT7921 needs it too |
+
+The USB ID is the `ID:` line printed by `asha-check.py` (also shown by `lsusb`);
+the Bluetooth part of an M.2 or PCIe Wi-Fi card is a USB device too.
 
 **Start here:** check your adapter before anything else (no devices needed).
 The script works on its own, so there is no need to clone the repository, and
