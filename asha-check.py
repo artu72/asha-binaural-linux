@@ -38,11 +38,43 @@ KNOWN = {
     "2357:0604": ("bad", "TP-Link UB500 (RTL8761BU): 27-byte LE buffer; kernel patch "
                          "under discussion on linux-bluetooth."),
 }
-VENDOR_NOTES = {
-    70: ("warn", "MediaTek MT7922: may need an explicit LE Set Data Length request "
-                 "(kernel patch under discussion on linux-bluetooth); otherwise "
-                 "ASHA stays at ~21 packets/s."),
+# MediaTek chip from the USB ID, as listed in the kernel's btusb device table
+# (Linux 7.3). Many MediaTek adapters match there by vendor only (0e8d), so
+# the chip is often unknown; 0489:e0f2 is listed under both MT7921 and MT7922A.
+MEDIATEK_IDS = {
+    "MT7615E": "13d3:3560",
+    "MT7663": "043e:310c 04ca:3801",
+    "MT7668": "043e:3109",
+    "MT7902": "0489:e156 0e8d:1ede 13d3:3579 13d3:3580 13d3:3594 13d3:3596",
+    "MT7920": "0489:e134 0489:e135 0489:e158 13d3:3620 13d3:3621 13d3:3622",
+    "MT7921": "0489:e0c8 0489:e0cd 0489:e0e0 0489:e0f2 04ca:3802 0e8d:0608 13d3:3563 "
+              "13d3:3564 13d3:3567 13d3:3576 13d3:3578 13d3:3583 13d3:3606",
+    "MT7922": "13d3:3585 13d3:3610",
+    "MT7922A": "0489:e0d8 0489:e0d9 0489:e0e2 0489:e0e4 0489:e0f1 0489:e0f2 0489:e0f5 "
+               "0489:e0f6 0489:e102 0489:e11d 0489:e152 0489:e153 0489:e170 0489:e174 "
+               "04ca:3804 04ca:3807 04ca:38e4 0e8d:223c 13d3:3568 13d3:3584 13d3:3605 "
+               "13d3:3607 13d3:3614 13d3:3615 13d3:3633 35f5:7922",
+    "MT7925": "0489:e0fa 0489:e10f 0489:e110 0489:e111 0489:e113 0489:e116 0489:e118 "
+              "0489:e11e 0489:e124 0489:e139 0489:e13a 0489:e14e 0489:e14f 0489:e150 "
+              "0489:e151 0e8d:8c38 13d3:3588 13d3:3602 13d3:3603 13d3:3604 13d3:3608 "
+              "13d3:3609 13d3:3613 13d3:3625 13d3:3627 13d3:3628 13d3:3630 2c7c:7009",
 }
+
+
+def mediatek_note(devid):
+    """The MediaTek caveat comes from one MT7922 (cochcoder's tests): name the
+    chip only when the USB ID tells it, and do not extend the finding to others."""
+    chip = " or ".join(c for c, ids in MEDIATEK_IDS.items() if devid in ids.split())
+    fix = ("explicit LE Set Data Length request (kernel patch under discussion on "
+           "linux-bluetooth)")
+    if chip in ("MT7922", "MT7922A"):
+        return ("MediaTek %s (from the USB ID): may need an %s; otherwise ASHA stays at "
+                "~21 packets/s (seen on an MT7922)." % (chip, fix))
+    who = ("the " + chip) if chip else "other MediaTek chips"
+    return ("MediaTek %s: an MT7922 needed an %s, otherwise ASHA stayed at ~21 packets/s; "
+            "not known whether %s need%s it too."
+            % ((chip + " (from the USB ID)") if chip else "(chip not known from the USB ID)",
+               fix, who, "s" if chip else ""))
 
 
 SOCK = None                                      # raw HCI socket, opened in main()
@@ -221,8 +253,8 @@ def main():
 
     if devid in KNOWN:
         lvl, msg = KNOWN[devid]; worse(lvl); notes.append(msg)
-    elif manuf in VENDOR_NOTES:
-        lvl, msg = VENDOR_NOTES[manuf]; worse(lvl); notes.append(msg)
+    elif manuf == 70:                            # MediaTek
+        worse("warn"); notes.append(mediatek_note(devid))
 
     print()
     label = {"ok": "SUITABLE (as far as can be checked without devices)",
