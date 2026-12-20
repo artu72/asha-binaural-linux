@@ -80,9 +80,11 @@ able to carry that over LE.
 | TP-Link UB500 (Realtek RTL8761BU, 27-byte LE ACL buffer) | **Unusable** with current kernels: each packet is split into 7 fragments; too slow, no audio or noise only. A pending kernel patch by Kyle Pepper ([patchwork 14926241](https://patchwork.kernel.org/project/bluetooth/patch/5a7311d6f4cc94931fd753e5fe0d54a2a65f631a.1793315289.git.cochcoder@proton.me/)) raises its LE MTU to 251; reported working with one device; our test with two devices (10 Dec 2026) gave badly distorted audio, also with a single Nucleus 7 |
 | Intel AX210 (LE ACL MTU 251) | **Works** |
 | Intel AX211, USB `8087:0033` (251-byte LE ACL buffer, Data Length Extension, 2M PHY) | **Suitable** according to `asha-check.py` (tester report; no audio test yet) |
+| Intel AX201, USB `8087:0026` (Intel NUC10i7FNH; 251-byte LE ACL buffer × 3, Data Length Extension, 2M PHY) | **Suitable** according to `asha-check.py` (tester report; not tried with devices). It has 3 LE buffers, the AX210 has 6 |
 | Intel Wireless-AC 9560 (older notebook) | **Unreliable**: drops the link when connection parameters are updated while the device uses peripheral latency |
-| Intel Wireless-AC, USB `8087:0a2a` (Bluetooth 4.2, 27-byte LE ACL buffer, no Data Length Extension) | **Unsuitable** according to `asha-check.py` (tester report; not tried with devices) |
+| Intel Wireless-AC, USB `8087:0a2a` (Bluetooth 4.2, 27-byte LE ACL buffer, no Data Length Extension) | **Unsuitable** according to `asha-check.py` (two tester reports; not tried with devices) |
 | Realtek, USB `0bda:c123` (ThinkPad E14 Gen 3 AMD; 135-byte LE ACL buffer, Data Length Extension, 2M PHY) | **Untested**: each packet is split into 2 fragments, a case nobody has tried with devices yet; `asha-check.py` says "usable with caveats" (tester report) |
+| MediaTek MT7921, USB `0e8d:0608` (251-byte LE ACL buffer, Data Length Extension, 2M PHY) | **Usable with caveats** according to `asha-check.py` (tester report; not tried with devices). The caveat is the script's note for all MediaTek controllers: it comes from an MT7922, which needed an explicit LE Set Data Length request; not known whether the MT7921 needs it too |
 
 **Start here:** check your adapter before anything else (no devices needed).
 The script works on its own, so there is no need to clone the repository, and
