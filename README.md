@@ -247,8 +247,9 @@ for the whole stream, and the two sides sounded out of step. With the adapter
 power-cycled before each stream this hit 6 of 20 streams.
 `patches/pipewire-1.6.12-asha-first-align.patch`
 ([MR !3281](https://gitlab.freedesktop.org/pipewire/pipewire/-/merge_requests/3281),
-open) forces that alignment once per start: 0 of 33 streams were offset with it.
-Master has the same code, so it needs the fix too.
+merged into master on 21 Dec 2026 as
+[fcc1708de](https://gitlab.freedesktop.org/pipewire/pipewire/-/commit/fcc1708de))
+forces that alignment once per start: 0 of 33 streams were offset with it.
 
 `patches/pipewire-1.6.12-asha-set-sync-trim.patch` (optional, a third commit
 that is not in the MR) also trims a remaining offset by adjusting the two
@@ -324,10 +325,9 @@ device that connected first). Each leader has its own saved value, so after a
 change with one side as leader, the old value comes back the next time the
 other side connects first.
 
-PipeWire master from 12 Dec 2026 on (commit 7a6955a or later) contains the
-PipeWire changes in sections 4–6, except the first-buffer alignment of MR !3281
-(open); the other patches in `patches/` are only needed for the 1.6.x releases
-(the optional trim is not upstream).
+PipeWire master from 21 Dec 2026 on (commit fcc1708de or later) contains all
+the PipeWire changes in sections 4–6; the patches in `patches/` are only needed
+for the 1.6.x releases (the optional trim is not upstream).
 
 ### 7. Helper service: `asha-auto`
 
@@ -670,7 +670,7 @@ and `journalctl --user -u wireplumber` for the corrections.
 | BlueZ | ASHA parameters requested at stream start and, in BlueZ master, 2M only after the audio channel opens (the first stream can fail on 1M); STOP sent after closing the audio channel; a pair needs a CE length | first-stream issue reported in the [!3234](https://gitlab.freedesktop.org/pipewire/pipewire/-/merge_requests/3234) thread (10 Dec 2026); cochcoder's RFC requests the ASHA parameters when the device is attached (11 Dec 2026), and its v2 (12 Dec 2026) also requests 2M at attach: tested here on Nucleus 7 + 8 ([results](https://lore.kernel.org/linux-bluetooth/c8445e62b121825ce8b051378453b14d4ecf90af.camel@gmail.com/)), harmless on the 1M-only Nucleus 7, but the devices ask for their own parameters again within 2-3 s, and the stored 1 s timeout makes reconnections fragile near the edge of range; the rest to be discussed; CE length depends on the kernel series |
 | PipeWire | binaural start and left/right drift on master (which replaced our `seq-sync` approach with position-based sequence numbers) | **merged** into master on 11 Dec 2026: merge request [!3234](https://gitlab.freedesktop.org/pipewire/pipewire/-/merge_requests/3234) (issue [#5644](https://gitlab.freedesktop.org/pipewire/pipewire/-/issues/5644)) |
 | PipeWire | ASHA RenderDelay (`Delay` of the transport) ignored: latency reported with a 125 ms default | **merged** into master on 11 Dec 2026: merge request [!3249](https://gitlab.freedesktop.org/pipewire/pipewire/-/merge_requests/3249) |
-| PipeWire | 18.25 ms left/right offset in the first stream after a reconnection, when both sides start in the same graph cycle | our merge request [!3281](https://gitlab.freedesktop.org/pipewire/pipewire/-/merge_requests/3281) (19 Dec 2026), open |
+| PipeWire | 18.25 ms left/right offset in the first stream after a reconnection, when both sides start in the same graph cycle | our merge request [!3281](https://gitlab.freedesktop.org/pipewire/pipewire/-/merge_requests/3281) (19 Dec 2026), **merged** into master on 21 Dec 2026 as fcc1708de |
 | PipeWire | losing the set leader silences both sides | cochcoder's merge request [!3254](https://gitlab.freedesktop.org/pipewire/pipewire/-/merge_requests/3254), tested here, **merged** into master on 12 Dec 2026; the remaining 2.4 s gap is addressed by WirePlumber [!1009](https://gitlab.freedesktop.org/pipewire/wireplumber/-/merge_requests/1009) (open, needs WirePlumber master) |
 | PipeWire | desktop volume only in software, never remembered for ASHA | cochcoder's commits ddafa2f78, 244d368ba, 3fde1c214, already in master; backported and tested on 1.6.12 (see 6). Not reported yet: the saved volume depends on which side connected first |
 | Fedora | backport of upstream ASHA fixes to the 1.6.x package | [Red Hat Bugzilla 2597016](https://bugzilla.redhat.com/show_bug.cgi?id=2597016) (11 Dec 2026), assigned to the package maintainer |
