@@ -167,7 +167,8 @@ and 8063/8063 in a 5-minute test), and there are no stalls.
 `patches/linux-7.3-l2cap-le-credits-ident0.patch` accepts identifier 0 for
 *LE Flow Control Credit* only, which has no response and does not need the
 identifier. It has been applied upstream to bluetooth-next
-([215f422f72f0](https://git.kernel.org/bluetooth/bluetooth-next/c/215f422f72f0));
+([215f422f72f0](https://git.kernel.org/bluetooth/bluetooth-next/c/215f422f72f0))
+and is in net-next, so it should reach mainline in Linux 7.5;
 the file in this repository is the same change rebased on Linux 7.3.
 
 ### 3. Overlapping connection events (two devices)
@@ -597,7 +598,9 @@ and `journalctl --user -u wireplumber` for the corrections.
   `state 5`, reset the adapter: `bluetoothctl power off && bluetoothctl power on`.
   Older versions of `asha-auto.py` could cause this by sending a raw HCI
   command while the kernel was connecting the second device (fixed: it now
-  waits for the connection setup to finish).
+  waits for the connection setup to finish). It also happens without
+  `asha-auto.py`, because of a kernel bug that is reported upstream (see
+  Upstream status).
 * **`asha-auto.py` shows `TX 0` and the link is stable**: the device is
   connected, but no audio is being sent to it (the script only watches, it does
   not play anything). Check that `Experimental = true` is set in
@@ -655,24 +658,39 @@ and `journalctl --user -u wireplumber` for the corrections.
   from upstream PipeWire master, so the patches here have it too (plain 1.6.12
   mixes correctly). Seen with one of our two devices connected; from the code,
   a single device without a partner is affected too. Reported as PipeWire
-  issue [#5660](https://gitlab.freedesktop.org/pipewire/pipewire/-/issues/5660).
+  issue [#5660](https://gitlab.freedesktop.org/pipewire/pipewire/-/issues/5660);
+  cochcoder's merge request
+  [!3279](https://gitlab.freedesktop.org/pipewire/pipewire/-/merge_requests/3279)
+  (open, together with WirePlumber
+  [!1009](https://gitlab.freedesktop.org/pipewire/wireplumber/-/merge_requests/1009))
+  fixes it.
 * The rebuilt kernel module must be rebuilt for every kernel update.
 * The channel map for `--channels` is chosen by hand; `asha-auto` could pick the
   cleanest channels itself by watching the controller's own map for a while.
 
 ## Upstream status
 
+In short, on 21 Dec 2026: the PipeWire patches in `patches/` are all in
+PipeWire master (except the optional trim), but no 1.6.x release has them yet;
+still open there is cochcoder's !3279 (one device: mix both channels), with
+WirePlumber !1009. The kernel fix for the credit stalls is on its way to
+Linux 7.5; the CE length is still under discussion. Our BlueZ crash fix is in
+BlueZ master, not yet in a release.
+
 | Component | Issue | Where |
 |---|---|---|
-| Linux kernel | LE Flow Control Credit with identifier 0 dropped (stalls) | **applied** to bluetooth-next on 8 Dec 2026 as [215f422f72f0](https://git.kernel.org/bluetooth/bluetooth-next/c/215f422f72f0) ([PATCH v2](https://lore.kernel.org/linux-bluetooth/20261208-l2cap-le-credits-ident0-v2-1-780a8b035007@gmail.com/)); expected in a future mainline release, until then rebuild the module |
-| Linux kernel | CE length 0 in LE Connection Update; no way for BlueZ to request a CE length | our [PATCH RFC v2](https://lore.kernel.org/linux-bluetooth/20261210-le-conn-ce-len-v2-1-a15b9d02a44d@gmail.com/) (10 Dec 2026) is withdrawn in favour of cochcoder's series, now [RFC v7](https://lore.kernel.org/linux-bluetooth/20261212060727.195676-1-cochcoder@proton.me/) (12 Dec 2026: per-device CE length and a preferred connection interval, both through mgmt), with our measurements. Under discussion: the maintainer is concerned about other devices sharing the controller; our keyboard/mouse test (see Troubleshooting) is in the thread, and the interval preference in v7 is meant for the case it found (a keyboard at an interval that does not fit 20 ms) |
+| Linux kernel | LE Flow Control Credit with identifier 0 dropped (stalls) | **applied** to bluetooth-next on 8 Dec 2026 as [215f422f72f0](https://git.kernel.org/bluetooth/bluetooth-next/c/215f422f72f0) ([PATCH v2](https://lore.kernel.org/linux-bluetooth/20261208-l2cap-le-credits-ident0-v2-1-780a8b035007@gmail.com/)), in net-next since 9 Dec 2026: expected in Linux 7.5. It has a `Fixes:` tag, so it is a candidate for the stable kernels. Until then rebuild the module |
+| Linux kernel | CE length 0 in LE Connection Update; no way for BlueZ to request a CE length, or a connection interval for a link that is already up | our [PATCH RFC v2](https://lore.kernel.org/linux-bluetooth/20261210-le-conn-ce-len-v2-1-a15b9d02a44d@gmail.com/) (10 Dec 2026) is withdrawn in favour of cochcoder's two series: [RFC v8](https://lore.kernel.org/linux-bluetooth/20261218232240.784882-1-cochcoder@proton.me/) (18 Dec 2026: per-device CE length and a temporary interval preference, both through mgmt; no BlueZ user yet) and "Live LE interval requests" [RFC v3](https://lore.kernel.org/linux-bluetooth/20261220003017.853093-1-cochcoder@proton.me/) (20 Dec 2026: an mgmt command that changes the interval of a live link), which worked here with cochcoder's BlueZ RFC v4 on Nucleus 7 + 8 ([results](https://lore.kernel.org/linux-bluetooth/6b217b3eabf3f2f15a00d9d0bd570cdcf1caf926.camel@gmail.com/)). Under discussion: the maintainer is concerned about other devices sharing the controller; our keyboard/mouse test (see Troubleshooting) is in the thread, and the interval preference is meant for the case it found (a keyboard at an interval that does not fit 20 ms) |
+| Linux kernel | BlueZ shows a device as connected while the kernel has no link, or the adapter stops reporting new connections (`state 5`): the Command Complete of another command ends the wait of a running synchronous HCI command | reported on linux-bluetooth on 11 Dec 2026 ([BUG](https://lore.kernel.org/linux-bluetooth/6530efe818eb4ebbd3b50ef77615373e73862a3c.camel@gmail.com/)), no reply yet; workaround in Troubleshooting ("A device does not reconnect") |
+| Linux kernel | TP-Link UB500 (RTL8761BU): 27-byte LE packets, no ASHA audio | cochcoder's [PATCH v6](https://lore.kernel.org/linux-bluetooth/20261220002447.835582-1-cochcoder@proton.me/) (20 Dec 2026), tested here ([results](https://lore.kernel.org/linux-bluetooth/76561475b84a2791eceb2bc7110f674f28a5ec8f.camel@gmail.com/)): one Nucleus 7 clean, Nucleus 7 + 8 with dropouts (see the adapter table) |
 | BlueZ | `bluetoothd` crashes (use-after-free) when a connected ASHA device is blocked or removed | [PATCH BlueZ](https://lore.kernel.org/linux-bluetooth/20261210-asha-endpoint-unregister-v1-1-8245d288c045@gmail.com/) "asha: Unregister endpoint when removing device" (10 Dec 2026), **applied** to BlueZ master on 11 Dec 2026 as [4292e8c5b41b](https://git.kernel.org/pub/scm/bluetooth/bluez.git/commit/?id=4292e8c5b41b); expected in the next BlueZ release after 5.88 |
-| BlueZ | ASHA parameters requested at stream start and, in BlueZ master, 2M only after the audio channel opens (the first stream can fail on 1M); STOP sent after closing the audio channel; a pair needs a CE length | first-stream issue reported in the [!3234](https://gitlab.freedesktop.org/pipewire/pipewire/-/merge_requests/3234) thread (10 Dec 2026); cochcoder's RFC requests the ASHA parameters when the device is attached (11 Dec 2026), and its v2 (12 Dec 2026) also requests 2M at attach: tested here on Nucleus 7 + 8 ([results](https://lore.kernel.org/linux-bluetooth/c8445e62b121825ce8b051378453b14d4ecf90af.camel@gmail.com/)), harmless on the 1M-only Nucleus 7, but the devices ask for their own parameters again within 2-3 s, and the stored 1 s timeout makes reconnections fragile near the edge of range; the rest to be discussed; CE length depends on the kernel series |
+| BlueZ | ASHA connection parameters requested only at stream start; in BlueZ master, 2M only after the audio channel opens (the first stream can fail on 1M); STOP sent after closing the audio channel; a pair needs a CE length | first-stream issue reported in the [!3234](https://gitlab.freedesktop.org/pipewire/pipewire/-/merge_requests/3234) thread (10 Dec 2026). cochcoder's RFC, now [v4](https://lore.kernel.org/linux-bluetooth/20261219072337.459312-1-cochcoder@proton.me/) (19 Dec 2026), requests the 20 ms interval on the live link (with the kernel's live-interval command) after discovery and again at stream start, without storing it for the next connection; the 2M request is gone, as the maintainer wants the kernel, not the profile, to choose the PHY. Tested here: v2 ([results](https://lore.kernel.org/linux-bluetooth/c8445e62b121825ce8b051378453b14d4ecf90af.camel@gmail.com/)) stored a 1 s timeout that made reconnections fragile near the edge of range; v4 ([results](https://lore.kernel.org/linux-bluetooth/6b217b3eabf3f2f15a00d9d0bd570cdcf1caf926.camel@gmail.com/)) works, but after a drop during a stream the first reconnection attempt always fails, so the device comes back after about 8 s instead of 1.5-2 s. The STOP order is still to be proposed; the CE length depends on the kernel series |
 | PipeWire | binaural start and left/right drift on master (which replaced our `seq-sync` approach with position-based sequence numbers) | **merged** into master on 11 Dec 2026: merge request [!3234](https://gitlab.freedesktop.org/pipewire/pipewire/-/merge_requests/3234) (issue [#5644](https://gitlab.freedesktop.org/pipewire/pipewire/-/issues/5644)) |
 | PipeWire | ASHA RenderDelay (`Delay` of the transport) ignored: latency reported with a 125 ms default | **merged** into master on 11 Dec 2026: merge request [!3249](https://gitlab.freedesktop.org/pipewire/pipewire/-/merge_requests/3249) |
 | PipeWire | 18.25 ms left/right offset in the first stream after a reconnection, when both sides start in the same graph cycle | our merge request [!3281](https://gitlab.freedesktop.org/pipewire/pipewire/-/merge_requests/3281) (19 Dec 2026), **merged** into master on 21 Dec 2026 as fcc1708de |
 | PipeWire | losing the set leader silences both sides | cochcoder's merge request [!3254](https://gitlab.freedesktop.org/pipewire/pipewire/-/merge_requests/3254), tested here, **merged** into master on 12 Dec 2026; the remaining 2.4 s gap is addressed by WirePlumber [!1009](https://gitlab.freedesktop.org/pipewire/wireplumber/-/merge_requests/1009) (open, needs WirePlumber master) |
-| PipeWire | desktop volume only in software, never remembered for ASHA | cochcoder's commits ddafa2f78, 244d368ba, 3fde1c214, already in master; backported and tested on 1.6.12 (see 6). Not reported yet: the saved volume depends on which side connected first |
+| PipeWire | desktop volume only in software, never remembered for ASHA | cochcoder's commits ddafa2f78, 244d368ba, 3fde1c214, in master; only the 1.6.x releases lack them (backported and tested on 1.6.12, see 6). Not reported yet: the saved volume depends on which side connected first (WirePlumber [!1009](https://gitlab.freedesktop.org/pipewire/wireplumber/-/merge_requests/1009), which moves the volume to the set, may change this; not tested) |
+| PipeWire | with only one device connected, only its own channel of a stereo stream is played (master since 31895fac3; plain 1.6.12 mixes correctly) | issue [#5660](https://gitlab.freedesktop.org/pipewire/pipewire/-/issues/5660) (16 Dec 2026); fixed by cochcoder's merge request [!3279](https://gitlab.freedesktop.org/pipewire/pipewire/-/merge_requests/3279) (open, needs WirePlumber [!1009](https://gitlab.freedesktop.org/pipewire/wireplumber/-/merge_requests/1009)), tested here on 1.6.12 |
 | Fedora | backport of upstream ASHA fixes to the 1.6.x package | [Red Hat Bugzilla 2597016](https://bugzilla.redhat.com/show_bug.cgi?id=2597016) (11 Dec 2026), assigned to the package maintainer |
 
 ## Reporting results
