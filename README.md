@@ -68,7 +68,11 @@ Nucleus 8), MED-EL (SONNET series via AudioStream), Oticon and Philips
 ordinary Bluetooth headsets.
 
 Bimodal users (an implant on one side and a hearing aid on the other, both
-ASHA) are exactly the "two devices" case this project is about.
+ASHA) are exactly the "two devices" case this project is about. One caveat:
+PipeWire joins two devices into one synchronized output only if they report
+the same HiSyncId. A tester's Nucleus 8 + ReSound pair reported different
+ones, so the two show up as separate outputs, not kept in sync. Whether this
+holds for every bimodal pair is not known yet.
 
 ## Bluetooth adapter: this matters
 
@@ -84,7 +88,7 @@ able to carry that over LE.
 | Intel Wireless-AC 9560 (older notebook) | `8087:0aaa` | **Unreliable**: drops the link when connection parameters are updated while the device uses peripheral latency |
 | MediaTek MT7921 (251-byte LE ACL buffer, Data Length Extension, 2M PHY) | `0e8d:0608` | **Usable with caveats** according to `asha-check.py` (tester report; not tried with devices). The caveat comes from an MT7922, which needed an explicit LE Set Data Length request; not known whether the MT7921 needs it too |
 | Realtek (ThinkPad E14 Gen 3 AMD; 135-byte LE ACL buffer, Data Length Extension, 2M PHY) | `0bda:c123` | **Untested**: each packet is split into 2 fragments, a case nobody has tried with devices yet; `asha-check.py` says "usable with caveats" (tester report) |
-| Realtek RTL8852BE-VT (HP Laptop 14; 251-byte LE ACL buffer × 8, Data Length Extension, 2M PHY) | `0bda:b86a` | **One device works, two do not** (tester report, kernel with the identifier-0 and CE-length patches): one device streamed for 449 s without losing a packet; with two devices the controller serves each 20 ms link only every other connection event (two packets every 40 ms) and one side breaks up. `asha-check.py` says "suitable" |
+| Realtek RTL8852BE-VT (HP Laptop 14; 251-byte LE ACL buffer × 8, Data Length Extension, 2M PHY) | `0bda:b86a` | **One device works, two do not** (tester report: kernel with the identifier-0 patch, CE length set from user space, the tester's own streaming tool instead of PipeWire): one device streamed for 449 s without losing a packet; with two devices (Nucleus 8 + ReSound) the controller serves each 20 ms link only every other connection event (two packets every 40 ms), whatever the CE length, and the implant side breaks up. `asha-check.py` says "suitable" |
 | TP-Link UB500 (Realtek RTL8761BU, 27-byte LE ACL buffer) | `2357:0604` | **With a pending kernel patch** ([v6](https://lore.kernel.org/linux-bluetooth/20261220002447.835582-1-cochcoder@proton.me/) by Kyle Pepper: LE MTU raised to 251 on firmware 0xdfc6d922 and 0x09a98a6b): one Nucleus 7 **clean**; Nucleus 7 + Nucleus 8 **work with dropouts** (about 3% and 10% of the packets lost); the author reports clean audio with two Nucleus 8. Reading the buffer size (e.g. with `asha-check.py`) undoes the patch until the adapter is powered off and on. Without the patch: no audio (each packet is split into 7 fragments) |
 
 The USB ID is the `ID:` line printed by `asha-check.py` (also shown by `lsusb`);
