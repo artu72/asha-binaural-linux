@@ -167,9 +167,10 @@ and 8063/8063 in a 5-minute test), and there are no stalls.
 
 `patches/linux-7.3-l2cap-le-credits-ident0.patch` accepts identifier 0 for
 *LE Flow Control Credit* only, which has no response and does not need the
-identifier. It has been applied upstream to bluetooth-next
-([215f422f72f0](https://git.kernel.org/bluetooth/bluetooth-next/c/215f422f72f0))
-and is in net-next, so it should reach mainline in Linux 7.5;
+identifier. It is in mainline as
+[215f422f72f0](https://git.kernel.org/torvalds/c/215f422f72f00342ff8c2339553d13f6ae189078)
+(merged on 22 Dec 2026, so it will be in Linux 7.5; it has a `Fixes:` tag,
+so it is a candidate for the stable kernels too);
 the file in this repository is the same change rebased on Linux 7.3.
 
 ### 3. Overlapping connection events (two devices)
@@ -671,16 +672,16 @@ and `journalctl --user -u wireplumber` for the corrections.
 
 ## Upstream status
 
-In short, on 21 Dec 2026: the PipeWire patches in `patches/` are all in
+In short, on 23 Dec 2026: the PipeWire patches in `patches/` are all in
 PipeWire master (except the optional trim), but no 1.6.x release has them yet;
 still open there is cochcoder's !3279 (one device: mix both channels), with
-WirePlumber !1009. The kernel fix for the credit stalls is on its way to
-Linux 7.5; the CE length is still under discussion. Our BlueZ crash fix is in
+WirePlumber !1009. The kernel fix for the credit stalls is in mainline
+(Linux 7.5); the CE length is still under discussion. Our BlueZ crash fix is in
 BlueZ master, not yet in a release.
 
 | Component | Issue | Where |
 |---|---|---|
-| Linux kernel | LE Flow Control Credit with identifier 0 dropped (stalls) | **applied** to bluetooth-next on 8 Dec 2026 as [215f422f72f0](https://git.kernel.org/bluetooth/bluetooth-next/c/215f422f72f0) ([PATCH v2](https://lore.kernel.org/linux-bluetooth/20261208-l2cap-le-credits-ident0-v2-1-780a8b035007@gmail.com/)), in net-next since 9 Dec 2026: expected in Linux 7.5. It has a `Fixes:` tag, so it is a candidate for the stable kernels. Until then rebuild the module |
+| Linux kernel | LE Flow Control Credit with identifier 0 dropped (stalls) | **in mainline** as [215f422f72f0](https://git.kernel.org/torvalds/c/215f422f72f00342ff8c2339553d13f6ae189078) ([PATCH v2](https://lore.kernel.org/linux-bluetooth/20261208-l2cap-le-credits-ident0-v2-1-780a8b035007@gmail.com/); bluetooth-next 8 Dec 2026, net-next 9 Dec, mainline 22 Dec): it will be in Linux 7.5. It has a `Fixes:` tag, so it is a candidate for the stable kernels. Until your distribution kernel has it, rebuild the module |
 | Linux kernel | CE length 0 in LE Connection Update; no way for BlueZ to request a CE length, or a connection interval for a link that is already up | our [PATCH RFC v2](https://lore.kernel.org/linux-bluetooth/20261210-le-conn-ce-len-v2-1-a15b9d02a44d@gmail.com/) (10 Dec 2026) is withdrawn in favour of cochcoder's two series: [RFC v8](https://lore.kernel.org/linux-bluetooth/20261218232240.784882-1-cochcoder@proton.me/) (18 Dec 2026: per-device CE length and a temporary interval preference, both through mgmt; no BlueZ user yet) and "Live LE interval requests" [RFC v3](https://lore.kernel.org/linux-bluetooth/20261220003017.853093-1-cochcoder@proton.me/) (20 Dec 2026: an mgmt command that changes the interval of a live link), which worked here with cochcoder's BlueZ RFC v4 on Nucleus 7 + 8 ([results](https://lore.kernel.org/linux-bluetooth/6b217b3eabf3f2f15a00d9d0bd570cdcf1caf926.camel@gmail.com/)). Under discussion: the maintainer is concerned about other devices sharing the controller; our keyboard/mouse test (see Troubleshooting) is in the thread, and the interval preference is meant for the case it found (a keyboard at an interval that does not fit 20 ms) |
 | Linux kernel | BlueZ shows a device as connected while the kernel has no link, or the adapter stops reporting new connections (`state 5`): the Command Complete of another command ends the wait of a running synchronous HCI command | reported on linux-bluetooth on 11 Dec 2026 ([BUG](https://lore.kernel.org/linux-bluetooth/6530efe818eb4ebbd3b50ef77615373e73862a3c.camel@gmail.com/)), no reply yet; workaround in Troubleshooting ("A device does not reconnect") |
 | Linux kernel | TP-Link UB500 (RTL8761BU): 27-byte LE packets, no ASHA audio | cochcoder's [PATCH v6](https://lore.kernel.org/linux-bluetooth/20261220002447.835582-1-cochcoder@proton.me/) (20 Dec 2026), tested here ([results](https://lore.kernel.org/linux-bluetooth/76561475b84a2791eceb2bc7110f674f28a5ec8f.camel@gmail.com/)): one Nucleus 7 clean, Nucleus 7 + 8 with dropouts (see the adapter table) |
