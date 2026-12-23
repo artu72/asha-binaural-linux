@@ -76,6 +76,10 @@ def mediatek_note(devid):
     chip = " or ".join(c for c, ids in MEDIATEK_IDS.items() if devid in ids.split())
     fix = ("explicit LE Set Data Length request (kernel patch under discussion on "
            "linux-bluetooth)")
+    if chip == "MT7921":
+        return ("MediaTek MT7921 (from the USB ID): one tester (MT7921K, two Oticon More 1) "
+                "needed no Data Length request; each device alone was stable, but with two "
+                "one side often fell to ~20 packets/s and reconnecting was unreliable.")
     if chip in ("MT7922", "MT7922A"):
         return ("MediaTek %s (from the USB ID): may need an %s; otherwise ASHA stays at "
                 "~21 packets/s (seen on an MT7922)." % (chip, fix))
