@@ -101,11 +101,14 @@ print("== events")
 for w, e in events:
     print(w.strftime("%H:%M:%S.%f")[:-3], e)
 print("\n== per second (TX/OK/CR per handle, dSEQ = first handle - second)")
-handles = sorted({int(k[2:]) for c in per.values() for k in c})
+# Columns only for the links that carry audio (not a mouse or keyboard on the same adapter).
+audio = sorted({int(k[2:]) for c in per.values() for k in c if k.startswith("TX")})
+handles = audio or sorted({int(k[2:]) for c in per.values() for k in c})
 for sec in sorted(per):
     c = per[sec]
     parts = ["h%d TX %3d OK %3d CR %3d" % (h, c["TX%d" % h], c["OK%d" % h], c["CR%d" % h]) for h in handles]
     ds = ""
-    if len(handles) == 2 and (sec, handles[0]) in last_seq_sec and (sec, handles[1]) in last_seq_sec:
-        ds = " | dSEQ %+d" % ((last_seq_sec[(sec, handles[0])] - last_seq_sec[(sec, handles[1])] + 128) % 256 - 128)
+    act = [h for h in audio if (sec, h) in last_seq_sec]     # sides streaming in this second
+    if len(act) == 2:
+        ds = " | dSEQ %+d" % ((last_seq_sec[(sec, act[0])] - last_seq_sec[(sec, act[1])] + 128) % 256 - 128)
     print(sec, " | ".join(parts) + ds)

@@ -22,10 +22,33 @@ SIGN_KEY=${SIGN_KEY:-/etc/pki/akmods/private/private_key.priv}
 SIGN_CERT=${SIGN_CERT:-/etc/pki/akmods/certs/public_key.der}
 SIGN_FILE=/usr/src/kernels/$KVER/scripts/sign-file
 MODULES="bluetooth btusb"
-# Modules that depend on bluetooth.ko and must go away before it can be unloaded.
-DEPENDENTS="btusb btintel btrtl btbcm btmtk rfcomm bnep hidp bluetooth_6lowpan"
+REMOVED=""              # modules unloaded by reload, loaded again afterwards
+AA_ACTIVE=no            # was asha-auto running before reload?
 
 die() { echo "error: $*" >&2; exit 1; }
+
+unload() {	# $1 module: unload what depends on it (from sysfs), then the module itself
+	local m=$1 h
+	for h in /sys/module/"$m"/holders/*; do
+		[ -e "$h" ] && unload "$(basename "$h")"
+	done
+	if [ -d "/sys/module/$m" ]; then
+		modprobe -r "$m" || die "cannot unload $m (in use? a running btmon or a service may hold a Bluetooth socket)"
+		REMOVED="$REMOVED $m"
+	fi
+}
+
+load_and_start() {	# load what was unloaded (btusb at least), start the services again
+	local m
+	for m in btusb $REMOVED; do modprobe "$m" 2>/dev/null || echo "warning: cannot load $m" >&2; done
+	modprobe rfcomm 2>/dev/null || true
+	modprobe bnep 2>/dev/null || true
+	sleep 1
+	dmesg | tail -n 30 | grep -iE "bluetooth|module verification|key was rejected|signature" || true
+	status
+	systemctl start bluetooth.service || echo "warning: bluetooth.service did not start" >&2
+	if [ "$AA_ACTIVE" = active ]; then systemctl start asha-auto.service || true; fi
+}
 [ "$(id -u)" = 0 ] || die "run as root"
 
 status() {
@@ -74,22 +97,16 @@ install)
 	;;
 reload)
 	echo "== stopping asha-auto and bluetooth"
+	AA_ACTIVE=$(systemctl is-active asha-auto.service 2>/dev/null || true)
 	systemctl stop asha-auto.service 2>/dev/null || true
 	systemctl stop bluetooth.service
+	# On any failure from here on, do not leave Bluetooth stopped.
+	trap 'echo "== reload failed: loading the modules and starting the services again" >&2; load_and_start' EXIT
 	echo "== unloading Bluetooth modules"
-	for m in $DEPENDENTS; do
-		if [ -d "/sys/module/$m" ]; then modprobe -r "$m" || die "cannot unload $m (in use?)"; fi
-	done
-	if [ -d /sys/module/bluetooth ]; then modprobe -r bluetooth || die "cannot unload bluetooth (in use?)"; fi
+	unload bluetooth
 	echo "== loading"
-	modprobe btusb
-	modprobe rfcomm 2>/dev/null || true
-	modprobe bnep 2>/dev/null || true
-	sleep 1
-	dmesg | tail -n 30 | grep -iE "bluetooth|module verification|key was rejected|signature" || true
-	status
-	systemctl start bluetooth.service
-	systemctl start asha-auto.service 2>/dev/null || true
+	trap - EXIT
+	load_and_start
 	echo "== done. As the user: systemctl --user restart pipewire pipewire-pulse wireplumber"
 	;;
 status)
