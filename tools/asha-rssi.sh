@@ -25,16 +25,18 @@ hci() {	# $1 OGF, $2 OCF, $3 handle (decimal): prints the return parameters as h
 	hcitool cmd "$1" "$2" "$lo" "$hi" 2>/dev/null | awk '/^>/{f=1; next} f{printf "%s ", $0}'
 }
 
+hex2dec='function h(s,  i, v) {v = 0; s = tolower(s); for (i = 1; i <= length(s); i++) v = v * 16 + index("0123456789abcdef", substr(s, i, 1)) - 1; return v}'	# no strtonum: mawk (Debian/Ubuntu) lacks it
+
 read_rssi() {	# $1 handle; prints dBm or "?"
-	hci 0x05 0x0005 "$1" | awk '{if (NF < 7 || $4 != "00") {print "?"; exit}
-		v = strtonum("0x"$NF); if (v > 127) v -= 256; print v}'
+	hci 0x05 0x0005 "$1" | awk "$hex2dec"'{if (NF < 7 || $4 != "00") {print "?"; exit}
+		v = h($NF); if (v > 127) v -= 256; print v}'
 }
 
 read_map() {	# $1 handle; prints "<n>ch" or "<n>ch -<excluded channel list>" or "?"
-	hci 0x08 0x0015 "$1" | awk '{if (NF < 11 || $4 != "00") {print "?"; exit}
+	hci 0x08 0x0015 "$1" | awk "$hex2dec"'{if (NF < 11 || $4 != "00") {print "?"; exit}
 		n = 0; ex = ""
 		for (c = 0; c < 37; c++) {
-			byte = strtonum("0x"$(7 + int(c / 8)))
+			byte = h($(7 + int(c / 8)))
 			if (int(byte / 2 ^ (c % 8)) % 2) n++
 			else ex = ex (ex == "" ? "" : ",") c
 		}

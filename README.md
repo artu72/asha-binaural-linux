@@ -415,6 +415,7 @@ sudo dnf install rpm-build rpmdevtools dnf-plugins-core
 rpmdev-setuptree
 cd ~/rpmbuild/SRPMS && dnf download --source pipewire
 rpm -i pipewire-1.6.12-*.src.rpm
+cd /path/to/asha-binaural-linux
 cp patches/pipewire-1.6.12-asha-backport.patch \
    patches/pipewire-1.6.12-asha-upstream-ae08e4b.patch \
    patches/pipewire-1.6.12-asha-set-sync.patch \
@@ -487,8 +488,8 @@ Install, set the CE length and reload (stop audio and `btmon` first):
 ```bash
 echo 'options bluetooth le_conn_ce_len=6' | sudo tee /etc/modprobe.d/asha-bluetooth.conf
 systemctl --user stop wireplumber pipewire-pulse pipewire pipewire.socket pipewire-pulse.socket
-sudo tools/bt-module.sh install net/bluetooth/bluetooth.ko
-sudo tools/bt-module.sh reload
+sudo /path/to/asha-binaural-linux/tools/bt-module.sh install net/bluetooth/bluetooth.ko
+sudo /path/to/asha-binaural-linux/tools/bt-module.sh reload
 cat /sys/module/bluetooth/parameters/le_conn_ce_len      # 6
 systemctl --user start pipewire.socket pipewire-pulse.socket wireplumber
 ```

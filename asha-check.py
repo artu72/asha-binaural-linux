@@ -226,6 +226,8 @@ def main():
         if r and r[0] == 0 and len(r) >= 6:
             le_len, le_num = le16(r, 1), le16(r, 4)
             notes.append("LE shares the BR/EDR ACL buffers.")
+    if le_len == 0:                              # shared buffers, but the shared read failed
+        le_len = None
     if le_len is None:
         worse("warn"); notes.append("Could not read the LE buffer size.")
         print("  LE ACL buffer:      ?")
@@ -267,9 +269,9 @@ def main():
         if m and m[0] == 0 and len(m) >= 9:
             max_tx = le16(m, 1)
             print("  Max LL TX payload:  %d bytes" % max_tx)
-            if max_tx < ASHA_FRAME + 4:
+            if max_tx < ASHA_FRAME:                  # the 167-byte frame includes the L2CAP header
                 worse("warn"); notes.append("Maximum link-layer payload %d < %d: audio packets "
-                                            "are fragmented on the air." % (max_tx, ASHA_FRAME + 4))
+                                            "are fragmented on the air." % (max_tx, ASHA_FRAME))
 
     if devid in KNOWN:
         lvl, msg = KNOWN[devid]; worse(lvl); notes.append(msg)
