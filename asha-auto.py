@@ -10,6 +10,7 @@
 #   sudo python3 asha-auto.py --quiet      # events only (used by the systemd service)
 #   sudo python3 asha-auto.py --no-pre     # do nothing while audio is stopped
 #   --name AA:BB:CC:DD:EE:01=left          # friendly label for a device (repeatable)
+#   --hci 1                                # follow hci1 (default: the first adapter that is up)
 #
 # Every second it prints, for each active LE connection:
 #   TX = audio packets sent, OK = completed by the controller,
@@ -89,6 +90,8 @@ ap.add_argument("--channels", metavar="LIST",
                 help="restrict the controller to these BLE data channels (0-36), e.g. 0-6,30-36 "
                      "(default: leave the channel map to the controller)")
 ap.add_argument("--quiet", action="store_true", help="events only, no per-second lines (used by the service)")
+ap.add_argument("--hci", type=int, metavar="N",
+                help="adapter to follow, hciN (default: the first adapter that is up, as hcitool does)")
 args = ap.parse_args()
 
 def parse_channels(spec):
@@ -139,7 +142,10 @@ last_tx = {}                                 # handle -> time of last audio pack
 stream_start = {}                            # handle -> start time of current stream
 applied = set()                              # handles our parameters were sent to
 waiting = set()                              # stream started, waiting for BlueZ's update
-pending = set()                              # our update sent, waiting for confirmation
+pending = {}                                 # handle -> time our update was sent, waiting for confirmation
+PENDING_MAX = 5.0       # s; a confirmation never came (lost reply): stop waiting
+upd_cmd_h = None                             # handle of the last LE Connection Update command seen
+hci_idx = args.hci                           # adapter index followed (None: not known yet)
 sup_tries = collections.Counter()            # handle -> retries after our update was superseded (this stream)
 SUP_MAX = 2
 queue = []                                   # handles to update now
@@ -168,6 +174,11 @@ asha_cache = {}                              # address -> (is ASHA, time checked
 ASHA_RECHECK = 10.0     # s; ask BlueZ again about a connected device not known as ASHA
 
 
+def hci_opt():
+    """hcitool option for the adapter followed."""
+    return ["-i", "hci%d" % hci_idx] if hci_idx is not None else []
+
+
 def log(msg):
     print(time.strftime("%H:%M:%S"), ">>", msg, flush=True)
 
@@ -189,9 +200,20 @@ def is_asha_addr(addr):
 
 
 def refresh_names():
+    global hci_idx
     while True:
         try:
-            out = subprocess.run(["hcitool", "con"], capture_output=True, text=True).stdout
+            if args.hci is None:
+                # hcitool without -i uses the first adapter that is up: follow the same one
+                devs = subprocess.run(["hcitool", "dev"], capture_output=True, text=True).stdout
+                m = re.search(r"\bhci(\d+)\b", devs)
+                idx = int(m.group(1)) if m else None
+                if idx is not None and idx != hci_idx:
+                    with lock:
+                        if hci_idx is not None:
+                            log("following hci%d (was hci%d)" % (idx, hci_idx))
+                        hci_idx = idx
+            out = subprocess.run(["hcitool"] + hci_opt() + ["con"], capture_output=True, text=True).stdout
             conns = [(int(m.group(2)), m.group(1).upper())
                      for m in re.finditer(r"LE (\S+) handle (\d+)", out)]
             cur = {h: NAMES.get(a, a[-5:]) for h, a in conns}
@@ -233,18 +255,21 @@ def wait_link_layer_quiet(what):
 def send_update(h):
     wait_link_layer_quiet("%s(%d) update" % (names.get(h, "?"), h))
     iv = round(args.interval / 1.25); to = args.timeout // 10; ce = round(args.ce / 0.625)
-    cmd = (["hcitool", "cmd", "0x08", "0x0013"] + le16(h) + le16(iv) + le16(iv)
+    cmd = (["hcitool"] + hci_opt() + ["cmd", "0x08", "0x0013"] + le16(h) + le16(iv) + le16(iv)
            + le16(args.latency) + le16(to) + le16(ce) + le16(ce))
     with lock:
-        pending.add(h); applied.add(h); waiting.discard(h)
+        pending[h] = time.monotonic(); applied.add(h); waiting.discard(h)
     r = subprocess.run(cmd, capture_output=True, text=True)
     # hcitool prints the first event it receives: usually the Command Status
-    # (0x0f), but during streaming another event may arrive first.
+    # (0x0f), but during streaming another event, or the Command Status of
+    # another command, may arrive first: only trust a status for opcode 0x2013.
     lines = r.stdout.splitlines()
     status = None
     for i, ln in enumerate(lines):
-        if "HCI Event: 0x0f" in ln and i + 1 < len(lines) and lines[i + 1].split():
-            status = lines[i + 1].split()[0]
+        if "HCI Event: 0x0f" in ln and i + 1 < len(lines):
+            t = lines[i + 1].split()
+            if len(t) >= 4 and t[2:4] == ["13", "20"]:
+                status = t[0]
     if status is None:
         esito = "sent (result follows from the controller's confirmation)"
     elif status == "00":
@@ -252,14 +277,14 @@ def send_update(h):
     else:
         esito = "REJECTED, status 0x" + status
         with lock:
-            pending.discard(h)
+            pending.pop(h, None)
     log("%s(%d): requested %.2f ms, latency %d, timeout %d ms, CE %.2f ms -> %s"
         % (names.get(h, "?"), h, args.interval, args.latency, args.timeout, args.ce, esito))
 
 
 def send_channel_map():
     wait_link_layer_quiet("channel map")
-    r = subprocess.run(["hcitool", "cmd", "0x08", "0x0014"] + CHMAP[0], capture_output=True, text=True)
+    r = subprocess.run(["hcitool"] + hci_opt() + ["cmd", "0x08", "0x0014"] + CHMAP[0], capture_output=True, text=True)
     lines = r.stdout.splitlines()
     status = None
     for i, ln in enumerate(lines):
@@ -311,6 +336,11 @@ def watchdog():
         now = time.monotonic()
         todo = None
         with lock:
+            for h, t in list(pending.items()):
+                if now - t >= PENDING_MAX:
+                    del pending[h]
+                    log("%s(%d): no confirmation of our update after %.0f s, no longer waiting"
+                        % (names.get(h, "?"), h, PENDING_MAX))
             streaming = [h for h in sorted(names)
                          if h in last_tx and now - last_tx[h] < IDLE_GAP
                          and now - stream_start.get(h, now) >= WD_SETTLE]
@@ -378,7 +408,7 @@ def readn(f, n):
 
 
 def handle_event(d):
-    global create_since, conn_activity
+    global create_since, conn_activity, upd_cmd_h
     code = d[0]
     if code == 0x13 and len(d) >= 3:                        # Number of Completed Packets
         for i in range(d[2]):
@@ -389,8 +419,10 @@ def handle_event(d):
         log("%s(%d): disconnected, reason 0x%02x (%s)"
             % (names.get(h, "?"), h, d[5], DISC_REASONS.get(d[5], "see Bluetooth Core spec, Vol 1 Part F")))
         params.pop(h, None); last_tx.pop(h, None); stream_start.pop(h, None); applied.discard(h)
-        waiting.discard(h); pending.discard(h); last_seq.pop(h, None)
+        waiting.discard(h); pending.pop(h, None); last_seq.pop(h, None)
         ours_now.discard(h); pre_due.pop(h, None); pre_hist.pop(h, None); sup_tries.pop(h, None)
+        # the handle can be reused by the next connection: forget this link
+        last_cmd.pop(h, None); asha.discard(h); others.discard(h)
     elif code == 0x3e and len(d) >= 3:
         sub = d[2]
         if sub == 0x03 and len(d) >= 12:                    # LE Connection Update Complete
@@ -408,7 +440,7 @@ def handle_event(d):
                 log("%s(%d): now %.2f ms, latency %d, timeout %d ms (%s)"
                     % (names.get(h, "?"), h, iv * 1.25, lat, to * 10, who))
                 if mine:
-                    pending.discard(h); ours_now.add(h)
+                    pending.pop(h, None); ours_now.add(h)
                 elif not superseded and iv == iv_u and ce_u \
                         and last_cmd.get(h) == (iv_u, iv_u, args.latency, args.timeout // 10, ce_u, ce_u):
                     ours_now.add(h); waiting.discard(h)      # BlueZ's update already had our CE
@@ -417,7 +449,7 @@ def handle_event(d):
                     log("%s(%d): BlueZ/kernel update already has CE %.2f ms: nothing to send"
                         % (names.get(h, "?"), h, args.ce))
                 else:
-                    ours_now.discard(h); pending.discard(h)
+                    ours_now.discard(h); pending.pop(h, None)
                     streaming = h in last_tx and time.monotonic() - last_tx[h] < IDLE_GAP
                     if streaming and superseded and not args.no_apply:
                         if sup_tries[h] < SUP_MAX:
@@ -430,12 +462,20 @@ def handle_event(d):
                                 % (names.get(h, "?"), h))
                     elif streaming and h in waiting and not args.no_apply:
                         waiting.discard(h); applied.discard(h); queue.append(h)
+                    elif streaming and h in applied and iv == iv_u and not args.no_apply \
+                            and (last_cmd.get(h) or (None,) * 6)[4] != ce_u:
+                        # a later update (e.g. BlueZ's, CE 0) replaced ours during the stream
+                        if sup_tries[h] < SUP_MAX:
+                            sup_tries[h] += 1
+                            log("%s(%d): a later update replaced our CE length, re-applying (attempt %d/%d)"
+                                % (names.get(h, "?"), h, sup_tries[h], SUP_MAX))
+                            applied.discard(h); queue.append(h)
                     elif not streaming:
                         waiting.discard(h)
                         if not args.no_apply and not args.no_pre:
                             pre_due[h] = time.monotonic() + PRE_WAIT
             else:
-                pending.discard(h)
+                pending.pop(h, None)
                 log("%s(%d): parameter update FAILED, status 0x%02x" % (names.get(h, "?"), h, st))
         elif sub in (0x01, 0x0a) and len(d) >= 4:          # (Enhanced) Connection Complete
             create_since = None; conn_activity = time.monotonic()
@@ -447,8 +487,13 @@ def handle_event(d):
                     params[h] = (iv * 1.25, lat, to * 10)
                     log("new connection, handle %d: %.2f ms, latency %d" % (h, iv * 1.25, lat))
     elif code == 0x0f and len(d) >= 6:                       # Command Status
-        if struct.unpack("<H", d[4:6])[0] in (0x200d, 0x2043) and d[2] != 0:
+        opc = struct.unpack("<H", d[4:6])[0]
+        if opc in (0x200d, 0x2043) and d[2] != 0:
             create_since = None                              # create connection rejected
+        elif opc == 0x2013 and d[2] != 0 and upd_cmd_h is not None:
+            if pending.pop(upd_cmd_h, None) is not None:     # no Update Complete will follow
+                log("%s(%d): our update was rejected, status 0x%02x"
+                    % (names.get(upd_cmd_h, "?"), upd_cmd_h, d[2]))
 
 
 tmpdir = tempfile.mkdtemp(prefix="asha-auto-")
@@ -468,6 +513,8 @@ try:
             _ol, ilen, flags, _dr, _ts = struct.unpack(">IIIIq", readn(f, 24))
             d = readn(f, ilen)
             op = flags & 0xffff
+            if hci_idx is not None and flags >> 16 != hci_idx:
+                continue                                          # another adapter
             now = time.monotonic()
             with lock:
                 if op == 4 and len(d) >= 8:                       # ACL TX
@@ -498,7 +545,7 @@ try:
                     opc = struct.unpack("<H", d[0:2])[0]
                     if opc == 0x2013 and len(d) >= 17:            # LE Connection Update
                         h = struct.unpack("<H", d[3:5])[0] & 0x0fff
-                        last_cmd[h] = struct.unpack("<HHHHHH", d[5:17])
+                        last_cmd[h] = struct.unpack("<HHHHHH", d[5:17]); upd_cmd_h = h
                     elif opc in (0x200d, 0x2043):                 # LE (Extended) Create Connection
                         create_since = now; conn_activity = now
                     elif opc == 0x0c03:                           # HCI Reset: the channel map is lost

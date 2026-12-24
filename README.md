@@ -572,7 +572,9 @@ Devices are shown by the last digits of their address; give them labels with
 
 Other options: `--ce 0` (comparison test without the CE length),
 `--no-pre` (do not touch the parameters while audio is stopped), `--timeout MS`,
-`--channels LIST`, `--quiet` (events only; used by the service).
+`--channels LIST`, `--quiet` (events only; used by the service), `--hci N`
+(with more than one adapter: the one to follow; default, the first adapter
+that is up, as `hcitool` does).
 
 ### Tools
 
