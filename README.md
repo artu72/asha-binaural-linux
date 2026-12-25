@@ -79,18 +79,25 @@ holds for every bimodal pair is not known yet.
 ASHA sends a 161-byte audio packet every 20 ms per device. The adapter must be
 able to carry that over LE.
 
-| Adapter | USB ID | Result |
-|---|---|---|
-| Intel AX201 (Intel NUC10i7FNH; 251-byte LE ACL buffer × 3, Data Length Extension, 2M PHY) | `8087:0026` | **Suitable** according to `asha-check.py` (tester report; not tried with devices). It has 3 LE buffers, the AX210 has 6 |
-| Intel AX210 (LE ACL MTU 251) | `8087:0032` | **Works** |
-| Intel AX211 (251-byte LE ACL buffer, Data Length Extension, 2M PHY) | `8087:0033` | **Suitable** according to `asha-check.py` (tester report; no audio test yet) |
-| Intel Wireless-AC (Bluetooth 4.2, 27-byte LE ACL buffer, no Data Length Extension) | `8087:0a2a` | **Unsuitable** according to `asha-check.py` (two tester reports; not tried with devices) |
-| Intel Wireless-AC 9560 (older notebook) | `8087:0aaa` | **Unreliable**: drops the link when connection parameters are updated while the device uses peripheral latency |
-| MediaTek MT7921K (AMD RZ608; 251-byte LE ACL buffer × 32, Data Length Extension, 2M PHY) | `0e8d:0608` | **Works, unstable with two devices** (tester report, two Oticon More 1, Fedora 45 with our kernel and PipeWire patches): each device alone is stable; both reach 50 packets/s each, best when the second connects after the first is already streaming, but one side often falls to ~20 packets/s, links drop and reconnecting is unreliable. No explicit LE Set Data Length request needed (251 bytes negotiated) |
-| Realtek (ThinkPad E14 Gen 3 AMD; 135-byte LE ACL buffer, Data Length Extension, 2M PHY) | `0bda:c123` | **Untested**: each packet is split into 2 fragments, a case nobody has tried with devices yet; `asha-check.py` says "usable with caveats" (tester report) |
-| Realtek RTL8852BE (ASUS Vivobook 16; 251-byte LE ACL buffer × 8, Data Length Extension, 2M PHY) | `0489:e123` | **Suitable** according to `asha-check.py` (tester report; not tried with devices). Not the same chip as the RTL8852BE-VT below, which has a problem with two devices; whether this one has it too is not known |
-| Realtek RTL8852BE-VT (HP Laptop 14; 251-byte LE ACL buffer × 8, Data Length Extension, 2M PHY) | `0bda:b86a` | **One device works, two do not** (tester report: kernel with the identifier-0 patch, CE length set from user space, the tester's own streaming tool instead of PipeWire): one device streamed for 449 s without losing a packet; with two devices (Nucleus 8 + ReSound) the controller serves each 20 ms link only every other connection event (two packets every 40 ms), whatever the CE length, and the implant side breaks up. `asha-check.py` says "suitable" |
-| TP-Link UB500 (Realtek RTL8761BU, 27-byte LE ACL buffer) | `2357:0604` | **With a pending kernel patch** ([v6](https://lore.kernel.org/linux-bluetooth/20261220002447.835582-1-cochcoder@proton.me/) by Kyle Pepper: LE MTU raised to 251 on firmware 0xdfc6d922 and 0x09a98a6b): one Nucleus 7 **clean**; Nucleus 7 + Nucleus 8 **work with dropouts** (about 3% and 10% of the packets lost); the author reports clean audio with two Nucleus 8. Reading the buffer size (e.g. with `asha-check.py`) undoes the patch until the adapter is powered off and on. Without the patch: no audio (each packet is split into 7 fragments) |
+| Adapter | LE ACL buffer | USB ID | Result | Notes |
+|---|---|---|---|---|
+| Intel AX201 | 251 × 3 | `8087:0026` | **Suitable** (`asha-check.py`) | Tester report (Intel NUC10i7FNH); not tried with devices. It has 3 LE buffers, the AX210 has 6 |
+| Intel AX210 | 251 × 6 | `8087:0032` | **Works** | Our setup, Nucleus 7 + Nucleus 8 (see [Tested setup](#tested-setup)) |
+| Intel AX211 | 251 × ? | `8087:0033` | **Suitable** (`asha-check.py`) | Tester report (Ubuntu 26.04): one Nucleus 7 plays, then breaks up after about 30 s because that kernel lacks the identifier-0 fix ([section 2](#2-the-kernel-drops-le-credits-with-identifier-0-stalls)), not because of the adapter. Not tried yet with the fix |
+| Intel Wireless-AC (Bluetooth 4.2) | 27 × 7 | `8087:0a2a` | **Unsuitable** (`asha-check.py`) | Two tester reports; no Data Length Extension. Not tried with devices |
+| Intel Wireless-AC 9560 | ? | `8087:0aaa` | **Unreliable** | Older notebook: drops the link when connection parameters are updated while the device uses peripheral latency |
+| MediaTek MT7921K (AMD RZ608) | 251 × 32 | `0e8d:0608` | **Works, unstable with two devices** | Tester report: two Oticon More 1, Fedora 45 with our kernel and PipeWire patches. Each device alone is stable; both reach 50 packets/s each, best when the second connects after the first is already streaming, but one side often falls to ~20 packets/s, links drop and reconnecting is unreliable. No explicit LE Set Data Length request needed (251 bytes negotiated) |
+| Realtek RTL8822CE | 135 × 8 | `0bda:c123` | **Untested** (`asha-check.py`: usable with caveats) | Tester report (ThinkPad E14 Gen 3 AMD). Each packet is split into 2 fragments, a case nobody has tried with devices yet |
+| Realtek RTL8852BE | 251 × 8 | `0489:e123` | **Suitable** (`asha-check.py`) | Tester report (ASUS Vivobook 16); not tried with devices. Not the same chip as the RTL8852BE-VT below, which has a problem with two devices; whether this one has it too is not known |
+| Realtek RTL8852BE-VT | 251 × 8 | `0bda:b86a` | **One device works, two do not** | Tester report (HP Laptop 14): kernel with the identifier-0 patch, CE length set from user space, the tester's own streaming tool instead of PipeWire. One device streamed for 449 s without losing a packet; with two devices (Nucleus 8 + ReSound) the controller serves each 20 ms link only every other connection event (two packets every 40 ms), whatever the CE length, and the implant side breaks up. `asha-check.py` says "suitable" |
+| TP-Link UB500 (Realtek RTL8761BU) | 27 × 8 | `2357:0604` | **With a pending kernel patch** | Patch [v6](https://lore.kernel.org/linux-bluetooth/20261220002447.835582-1-cochcoder@proton.me/) by Kyle Pepper: LE MTU raised to 251 on firmware 0xdfc6d922 and 0x09a98a6b. One Nucleus 7 **clean**; Nucleus 7 + Nucleus 8 **work with dropouts** (about 3% and 10% of the packets lost); the author reports clean audio with two Nucleus 8. Reading the buffer size (e.g. with `asha-check.py`) undoes the patch until the adapter is powered off and on. Without the patch: no audio (each packet is split into 7 fragments) |
+
+The LE ACL buffer is bytes per packet × number of packets, the `LE ACL buffer:`
+line printed by `asha-check.py` (`?`: not reported). An ASHA packet takes 167
+bytes, so with a smaller buffer it is split into fragments. Every adapter that
+reported its features has Data Length Extension and 2M PHY, except the Intel
+Wireless-AC (Bluetooth 4.2), which has neither. The chip names come from the
+kernel's btusb table where the report did not give them.
 
 The USB ID is the `ID:` line printed by `asha-check.py` (also shown by `lsusb`);
 the Bluetooth part of an M.2 or PCIe Wi-Fi card is a USB device too.
