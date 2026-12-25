@@ -47,7 +47,7 @@ make binaural streaming work.
 | Component | Version / model |
 |---|---|
 | Devices | Cochlear Nucleus 7 (left) + Cochlear Nucleus 8 (right), same HiSyncId |
-| OS | Fedora 45, kernel 7.3.10, Secure Boot enabled. We have used every 7.3 update from 7.3.6 to 7.3.10, rebuilding the module each time: the patches applied unchanged (only line offsets) and we have seen no regressions so far |
+| OS | Fedora 45, kernel 7.3.11, Secure Boot enabled. We have used every 7.3 update from 7.3.6 to 7.3.11, rebuilding the module each time: the patches applied unchanged (only line offsets) and we have seen no regressions so far |
 | Kernel Bluetooth | `bluetooth.ko` rebuilt with the two patches in `patches/` (signed for Secure Boot) |
 | BlueZ | 5.88, `Experimental = true`. The results below were measured with the unmodified Fedora package. Since 10 Dec 2026 we run it with our crash fix (see Upstream status), which does not touch streaming, and since 12 Dec with the ASHA code of BlueZ master backported, to test cochcoder's RFC. Neither is required |
 | PipeWire | 1.6.12 + the seven patches in `patches/` (backport, ASHA code of master, MR !3234, MR !3249, MR !3254, hardware volume, MR !3281) |
@@ -456,7 +456,7 @@ enrolled with `mokutil --import`), installs it in `/lib/modules/$(uname -r)/upda
 and reloads the Bluetooth stack.
 
 ```bash
-V=$(uname -r); V=${V%.*}                      # e.g. 7.3.10-300.fc45
+V=$(uname -r); V=${V%.*}                      # e.g. 7.3.11-300.fc45
 sudo dnf install kernel-devel-$(uname -r)
 mkdir -p ~/kernel-bt && cd ~/kernel-bt
 dnf download --source --enablerepo='fedora-source,updates-source' kernel-$V
