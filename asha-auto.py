@@ -72,8 +72,29 @@
 # connections (a mouse, a keyboard) keep the parameters they asked for; the
 # pre-application above used to move them to the audio parameters as well.
 #
-# Requires btmon, bluetoothctl and hcitool (Fedora: bluez, bluez-deprecated) and root.
-import argparse, os, re, struct, subprocess, tempfile, threading, time, collections
+# Stuck reconnections (--unstick observe, off by default; observation only, it
+# never resets anything): sometimes one device of a pair does not come back
+# although it is switched on and in range (switching it off and on does not
+# help; restarting bluetooth does), or BlueZ reports a device connected while the
+# kernel has no link to it. The script logs:
+#  - a paired ASHA device that BlueZ reports connected while the kernel has no
+#    link to it (or the reverse) for A_GRACE s;
+#  - a member of a pair (same HiSyncId, when known) that stays unconnected for
+#    MISSING_GRACE s while the other one is connected, with what the kernel is
+#    doing (LE scan on or off, connection attempts, one pending);
+#  - an LE connection attempt pending for CREATE_LONG s without completing;
+# and, for a missing member, runs a short active LE scan (bluetoothctl scan le,
+# SCAN_TIME s): after MISSING_GRACE s, SCAN_STREAM_DELAY s after an audio stream
+# starts, and every SCAN_REPEAT s (at most SCAN_PERIODIC times). If the device
+# is seen but still does not connect SCAN_WAIT s later, the log says what the
+# remedy would do (power-cycle the adapter, then restart bluetooth.service); if
+# it is not seen, it is switched off, out of range or connected elsewhere. The
+# packets sent and completed on the streaming links during each scan are logged
+# too, to see whether scanning disturbs the audio. No scan with --no-apply or
+# with more than one adapter (bluetoothctl scans on its default one).
+#
+# Requires btmon, bluetoothctl, busctl and hcitool (Fedora: bluez, bluez-deprecated) and root.
+import argparse, json, os, re, struct, subprocess, tempfile, threading, time, collections
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--interval", type=float, default=20.0, help="connection interval, ms (default 20)")
@@ -92,6 +113,9 @@ ap.add_argument("--channels", metavar="LIST",
 ap.add_argument("--quiet", action="store_true", help="events only, no per-second lines (used by the service)")
 ap.add_argument("--hci", type=int, metavar="N",
                 help="adapter to follow, hciN (default: the first adapter that is up, as hcitool does)")
+ap.add_argument("--unstick", choices=["observe"],
+                help="watch for devices that do not reconnect (observe: log and probe with a short LE scan, "
+                     "never reset anything)")
 args = ap.parse_args()
 
 def parse_channels(spec):
@@ -172,6 +196,24 @@ asha = set()                                 # handles of devices BlueZ lists wi
 others = set()                               # other LE connections (mouse, keyboard...): left alone
 asha_cache = {}                              # address -> (is ASHA, time checked)
 ASHA_RECHECK = 10.0     # s; ask BlueZ again about a connected device not known as ASHA
+# --unstick (see the header)
+kernel_links = {}                            # address -> hcitool con state (1 = connected, 5 = connecting)
+create_addr = None                           # peer address of the last LE (Extended) Create Connection
+n_creates = collections.Counter()            # address -> LE create connection commands since start
+n_create_all = 0; n_fail_all = 0             # all create commands / failed connection completions since start
+scan_on = (None, 0.0)                        # last LE Set (Extended) Scan Enable value and its time
+scanning = False                             # our active scan is running
+found = collections.defaultdict(list)        # address -> RSSIs of MGMT Device Found during our scan
+scan_tx = collections.Counter(); scan_ok = collections.Counter()   # handle -> audio packets during our scan
+A_GRACE = 10.0          # s BlueZ and the kernel may disagree about a link (connection setup, teardown)
+MISSING_GRACE = 60.0    # s a member of a pair stays away, while the other one is connected, before it counts
+CREATE_LONG = 30.0      # s an LE Create Connection may stay pending (the kernel gives up after 20 s)
+SCAN_TIME = 10          # s of active LE scan
+SCAN_WAIT = 15.0        # s after the scan for a device that was seen to connect
+SCAN_GAP = 60.0         # s at least between two scans
+SCAN_REPEAT = 600.0     # s between the periodic scans for one missing device
+SCAN_PERIODIC = 3       # periodic scans for one missing device (stream starts add more)
+SCAN_STREAM_DELAY = 10.0  # s after a stream starts with a device missing before scanning
 
 
 def hci_opt():
@@ -218,7 +260,10 @@ def refresh_names():
                      for m in re.finditer(r"LE (\S+) handle (\d+)", out)]
             cur = {h: NAMES.get(a, a[-5:]) for h, a in conns}
             cur_asha = {h for h, a in conns if is_asha_addr(a)}
+            links = {m.group(1).upper(): int(m.group(2))
+                     for m in re.finditer(r"LE (\S+) handle \d+ state (\d+)", out)}
             with lock:
+                kernel_links.clear(); kernel_links.update(links)
                 for h, a in conns:
                     if h not in cur_asha and h not in others and h not in last_tx:
                         log("%s(%d): not an ASHA device, its parameters are left alone" % (cur[h], h))
@@ -407,13 +452,215 @@ def readn(f, n):
     return buf
 
 
+def fmt_addr(b):
+    return ":".join("%02X" % x for x in reversed(b))
+
+
+def lbl(a):
+    return NAMES.get(a, a[-5:])
+
+
+def dur(s):
+    return "%.0f min" % (s / 60) if s >= 120 else "%.0f s" % s
+
+
+def bluez_state():
+    """(followed adapter powered, number of adapters, paired ASHA devices on it:
+    address -> (BlueZ connected, HiSyncId or None)), from BlueZ's object tree."""
+    out = subprocess.run(["busctl", "--json=short", "call", "org.bluez", "/",
+                          "org.freedesktop.DBus.ObjectManager", "GetManagedObjects"],
+                         capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=5).stdout
+    objs = json.loads(out)["data"][0]
+    ad = "/org/bluez/hci%d" % hci_idx
+    n_adapters = sum(1 for i in objs.values() if "org.bluez.Adapter1" in i)
+    powered = bool(objs.get(ad, {}).get("org.bluez.Adapter1", {}).get("Powered", {}).get("data"))
+    devs = {}
+    for path, ifs in objs.items():
+        dev = ifs.get("org.bluez.Device1")
+        if not dev or not path.startswith(ad + "/"):
+            continue
+        prop = lambda k, default=None: dev.get(k, {}).get("data", default)
+        if not prop("Paired") or ASHA_UUID not in [u.lower() for u in prop("UUIDs", [])]:
+            continue
+        sync = objs.get(path + "/asha", {}).get("org.bluez.MediaEndpoint1", {}).get("HiSyncId", {}).get("data")
+        devs[prop("Address", "").upper()] = (bool(prop("Connected")), tuple(sync) if sync else None)
+    return powered, n_adapters, devs
+
+
+def kernel_summary(a, ep, now):
+    """What the kernel did about a missing device since its episode started."""
+    with lock:
+        sv, st = scan_on
+        cs, state = create_since, kernel_links.get(a)
+        ca = n_creates[a] - ep["c_a"]; call = n_create_all - ep["c_all"]; fails = n_fail_all - ep["f_all"]
+    s = ("LE scan %s for %s" % ("on" if sv else "off", dur(now - st)) if sv is not None
+         else "LE scan state not seen yet")
+    s += "; connection attempts: %d to it, %d to other addresses, %d failed" % (ca, call - ca, fails)
+    if cs is not None:
+        s += "; one pending for %.0f s" % (now - cs)
+    if state is not None:
+        s += "; hcitool con: state %d" % state
+    return s
+
+
+def probe_scan(targets):
+    """Short active LE scan: which missing devices advertise, and what the audio did meanwhile."""
+    global scanning
+    with lock:
+        found.clear(); scan_tx.clear(); scan_ok.clear(); scanning = True
+    t0 = time.monotonic()
+    try:
+        subprocess.run(["bluetoothctl", "--timeout", str(SCAN_TIME), "scan", "le"], stdin=subprocess.DEVNULL,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=SCAN_TIME + 15)
+    except Exception:
+        pass
+    with lock:
+        scanning = False
+        seen = {a: list(found.get(a, ())) for a in targets}
+        audio = ["%s(%d) TX %d OK %d" % (names.get(h, "?"), h, scan_tx[h], scan_ok[h]) for h in sorted(scan_tx)]
+    took = time.monotonic() - t0
+    if audio:
+        log("audio during the %.0f s scan: %s (50/s would be %d)" % (took, ", ".join(audio), round(50 * took)))
+    return t0, seen
+
+
+def observer():
+    """--unstick observe: see the header."""
+    miss = {}                                # address -> episode of a pair member that does not reconnect
+    odd = {}                                 # address -> [kind, since, reported]: BlueZ and kernel disagree
+    sync_ids = {}                            # address -> HiSyncId (kept while BlueZ does not show it)
+    last_scan = -1e9; create_logged = None; noscan_logged = False; last_err = None
+    while True:
+        time.sleep(2)
+        try:
+            if hci_idx is None:
+                continue
+            try:
+                powered, n_adapters, devs = bluez_state()
+            except Exception:
+                powered, n_adapters, devs = False, 0, {}       # BlueZ not running (e.g. restarting)
+            now = time.monotonic()
+            with lock:
+                links = {a for a, s in kernel_links.items() if s == 1}
+                starts = [stream_start[h] for h in stream_start if h in last_tx and now - last_tx[h] < IDLE_GAP]
+                cs, ca = create_since, create_addr
+            if cs is not None and now - cs >= CREATE_LONG and create_logged != cs:
+                create_logged = cs
+                log("LE connection attempt to %s pending for %.0f s, no completion" % (ca or "?", now - cs))
+            if not powered:
+                for a, ep in miss.items():
+                    if ep["logged"]:
+                        log("%s: adapter off or BlueZ restarting after %s missing, no longer watching"
+                            % (lbl(a), dur(now - ep["since"])))
+                miss.clear(); odd.clear()
+                continue
+            for a, (_conn, sync) in devs.items():
+                if sync:
+                    sync_ids[a] = sync
+
+            # BlueZ and the kernel disagree about a link
+            for a, (conn, _sync) in devs.items():
+                kind = "A" if conn and a not in links else "K" if a in links and not conn else None
+                o = odd.get(a)
+                if kind is None:
+                    if o and o[2]:
+                        log("%s: BlueZ and the kernel agree again after %s" % (lbl(a), dur(now - o[1])))
+                    odd.pop(a, None)
+                elif o is None or o[0] != kind:
+                    odd[a] = [kind, now, False]
+                elif not o[2] and now - o[1] >= A_GRACE:
+                    o[2] = True
+                    if kind == "A":
+                        log("%s: BlueZ reports it connected but the kernel has no link, for %.0f s (stuck): "
+                            "would power-cycle the adapter [observe only]" % (lbl(a), now - o[1]))
+                    else:
+                        log("%s: the kernel has a link but BlueZ reports it disconnected, for %.0f s"
+                            % (lbl(a), now - o[1]))
+
+            # a member of a pair that does not reconnect
+            for a in list(miss):
+                if a not in devs or a in links:
+                    ep = miss.pop(a)
+                    if ep["logged"] and a in links:
+                        after = ""
+                        if ep["scans"] and now - ep["scan_t"] < SCAN_TIME + SCAN_WAIT + 10:
+                            after = ", %.0f s after the last scan started" % (now - ep["scan_t"])
+                        log("%s: connected again after %s missing (%d scans, seen in %d)%s"
+                            % (lbl(a), dur(now - ep["since"]), ep["scans"], ep["seen"], after))
+            due = []
+            for a, (conn, _sync) in devs.items():
+                if a in links or conn:
+                    continue
+                mates = [b for b in devs if b != a and b in links
+                         and not (a in sync_ids and b in sync_ids and sync_ids[a] != sync_ids[b])]
+                ep = miss.get(a)
+                if ep is None:
+                    if not mates:
+                        continue
+                    with lock:
+                        miss[a] = ep = {"since": now, "logged": False, "scans": 0, "seen": 0, "scan_t": -1e9,
+                                        "periodic": 0, "verdict": None,
+                                        "c_a": n_creates[a], "c_all": n_create_all, "f_all": n_fail_all}
+                if now - ep["since"] < MISSING_GRACE or not mates:
+                    continue
+                if not ep["logged"]:
+                    ep["logged"] = True
+                    log("%s: not connected for %s while %s is; %s" % (lbl(a), dur(now - ep["since"]),
+                        " and ".join(lbl(b) for b in mates), kernel_summary(a, ep, now)))
+                if ep["verdict"] is not None and now >= ep["verdict"]:
+                    ep["verdict"] = None
+                    log("%s: seen in the scan but still not connected %.0f s later: would power-cycle the adapter "
+                        "now, then restart bluetooth.service if still missing 30 s after that [observe only]; %s"
+                        % (lbl(a), SCAN_WAIT, kernel_summary(a, ep, now)))
+                if ep["verdict"] is not None:
+                    continue
+                if ep["scans"] == 0:
+                    due.append((a, "first check"))
+                elif any(t > ep["scan_t"] and now - t >= SCAN_STREAM_DELAY for t in starts):
+                    due.append((a, "audio stream started"))
+                elif now - ep["scan_t"] >= SCAN_REPEAT and ep["periodic"] < SCAN_PERIODIC:
+                    due.append((a, "periodic"))
+            if not due or now - last_scan < SCAN_GAP:
+                continue
+            if args.no_apply or n_adapters != 1:
+                if not noscan_logged:
+                    noscan_logged = True
+                    log("no scan for missing devices: %s" % ("--no-apply" if args.no_apply else
+                        "more than one adapter (bluetoothctl scans on its default one)"))
+                continue
+            t0, seen = probe_scan([a for a, _why in due])
+            last_scan = time.monotonic()
+            with lock:
+                links = {a for a, s in kernel_links.items() if s == 1}
+            for a, why in due:
+                ep = miss[a]
+                ep["scans"] += 1; ep["scan_t"] = t0
+                if why == "periodic":
+                    ep["periodic"] += 1
+                rssi = seen[a]
+                if rssi:
+                    ep["seen"] += 1
+                    log("%s: scan (%s): seen, %d reports, RSSI %d to %d dBm" % (lbl(a), why, len(rssi), min(rssi), max(rssi)))
+                    if a not in links:
+                        ep["verdict"] = time.monotonic() + SCAN_WAIT
+                else:
+                    log("%s: scan (%s): not seen (switched off, out of range or connected elsewhere): nothing to do"
+                        % (lbl(a), why))
+        except Exception as e:                   # keep watching; log each new error once
+            if repr(e) != last_err:
+                last_err = repr(e)
+                log("stuck-reconnection observer: %r" % e)
+
+
 def handle_event(d):
-    global create_since, conn_activity, upd_cmd_h
+    global create_since, conn_activity, upd_cmd_h, n_fail_all
     code = d[0]
     if code == 0x13 and len(d) >= 3:                        # Number of Completed Packets
         for i in range(d[2]):
             h, c = struct.unpack("<HH", d[3 + 4 * i:7 + 4 * i])
             ok[h & 0x0fff] += c
+            if scanning:
+                scan_ok[h & 0x0fff] += c
     elif code == 0x05 and len(d) >= 6:                      # Disconnection Complete
         h = struct.unpack("<H", d[3:5])[0] & 0x0fff
         log("%s(%d): disconnected, reason 0x%02x (%s)"
@@ -479,6 +726,8 @@ def handle_event(d):
                 log("%s(%d): parameter update FAILED, status 0x%02x" % (names.get(h, "?"), h, st))
         elif sub in (0x01, 0x0a) and len(d) >= 4:          # (Enhanced) Connection Complete
             create_since = None; conn_activity = time.monotonic()
+            if d[3] != 0:
+                n_fail_all += 1
             if d[3] == 0:
                 h = struct.unpack("<H", d[4:6])[0] & 0x0fff
                 o = 14 if sub == 0x01 else 26
@@ -500,11 +749,13 @@ tmpdir = tempfile.mkdtemp(prefix="asha-auto-")
 fifo = os.path.join(tmpdir, "btmon.fifo")
 os.mkfifo(fifo)
 p = subprocess.Popen(["btmon", "-w", fifo], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-for fn in (refresh_names, applier, watchdog) + (() if args.quiet else (printer,)):
+for fn in ((refresh_names, applier, watchdog) + (() if args.quiet else (printer,))
+           + ((observer,) if args.unstick else ())):
     threading.Thread(target=fn, daemon=True).start()
-log("started: %s" % ("monitor only" if args.no_apply else
+log("started: %s%s" % ("monitor only" if args.no_apply else
     "applying %.2f ms, latency %d, timeout %d ms, CE %.2f ms at stream start (fallback %.1f s)"
-    % (args.interval, args.latency, args.timeout, args.ce, args.delay)))
+    % (args.interval, args.latency, args.timeout, args.ce, args.delay),
+    "; watching for stuck reconnections (observe only)" if args.unstick else ""))
 
 try:
     with open(fifo, "rb", buffering=0) as f:
@@ -523,6 +774,8 @@ try:
                     cid = struct.unpack("<H", d[6:8])[0]
                     if pb != 1 and cid >= 0x40 and ilen >= 100:
                         tx[h] += 1; rate_cnt[h] += 1
+                        if scanning:
+                            scan_tx[h] += 1
                         if len(d) >= 11:
                             last_seq[h] = d[10]
                         if h not in last_tx or now - last_tx[h] >= IDLE_GAP:
@@ -548,6 +801,12 @@ try:
                         last_cmd[h] = struct.unpack("<HHHHHH", d[5:17]); upd_cmd_h = h
                     elif opc in (0x200d, 0x2043):                 # LE (Extended) Create Connection
                         create_since = now; conn_activity = now
+                        o = 6 if opc == 0x2043 else 9             # Peer_Address
+                        if len(d) >= o + 6:
+                            create_addr = fmt_addr(d[o:o + 6])
+                            n_creates[create_addr] += 1; n_create_all += 1
+                    elif opc in (0x200c, 0x2042) and len(d) >= 4:  # LE Set (Extended) Scan Enable
+                        scan_on = (d[3], now)
                     elif opc == 0x0c03:                           # HCI Reset: the channel map is lost
                         create_since = None
                         if CHMAP is not None and not args.no_apply:
@@ -557,6 +816,11 @@ try:
                     cid = struct.unpack("<H", d[6:8])[0]
                     if cid == 0x0005 and d[8] == 0x16:
                         cr[h] += struct.unpack("<H", d[14:16])[0]
+                elif op == 17 and scanning and len(d) >= 14 \
+                        and struct.unpack("<H", d[4:6])[0] == 0x0012:
+                    # MGMT Device Found (cookie, event code, address, type, RSSI...):
+                    # the identity address once the kernel resolved the device's RPA
+                    found[fmt_addr(d[6:12])].append(struct.unpack("b", d[13:14])[0])
 except (KeyboardInterrupt, EOFError):
     pass
 finally:

@@ -376,6 +376,7 @@ and becomes unnecessary once that is fixed:
 | Parameters re-applied while idle (`--no-pre` disables) | devices ask for 30 ms / latency 5 when idle, so every stream starts with an update | already now with the rebuilt kernel module (`le_conn_ce_len`): use `--no-pre`. Without the module: once the update at stream start carries the CE length, or BlueZ sets the ASHA parameters at connection, as Android does |
 | Rate watchdog | controller placing the two links on top of each other, also when one side reconnects during a stream | the CE length is used when connections are created, and the running link is re-placed when the other side rejoins |
 | Channel map (`--channels`) | crowded 2.4 GHz band | nothing upstream: an optional local setting |
+| Stuck reconnection watch (`--unstick observe`, experimental: logs only) | a device that does not come back although it is on and in range, or BlueZ reporting a link the kernel no longer has (see Troubleshooting) | the kernel and BlueZ reconnect reliably (the cmd_sync bug in Upstream status is one known cause) |
 | Monitor, disconnection reasons, `--no-apply` | — | never: diagnostics |
 
 **With the rebuilt kernel module, use `--no-pre`.** The module puts the CE
@@ -582,7 +583,11 @@ Other options: `--ce 0` (comparison test without the CE length),
 `--no-pre` (do not touch the parameters while audio is stopped), `--timeout MS`,
 `--channels LIST`, `--quiet` (events only; used by the service), `--hci N`
 (with more than one adapter: the one to follow; default, the first adapter
-that is up, as `hcitool` does).
+that is up, as `hcitool` does), `--unstick observe` (experimental: logs when
+one device of a pair stays away for a minute while the other is connected,
+or when BlueZ and the kernel disagree about a link, and checks with a 10 s
+LE scan whether the missing device is advertising; it only reports what a
+reset would do and never resets anything).
 
 ### Tools
 
@@ -613,6 +618,10 @@ and `journalctl --user -u wireplumber` for the corrections.
   (`scan on` first), and the phone's Bluetooth must be off. If BlueZ shows it
   as connected but `hcitool con` does not, or `hcitool con` shows it stuck in
   `state 5`, reset the adapter: `bluetoothctl power off && bluetoothctl power on`.
+  If one device of a pair stays away although it is on and in range (switching
+  it off and on does not help), a short active scan (`bluetoothctl --timeout 15
+  scan le`) brought it back in some cases; otherwise
+  `sudo systemctl restart bluetooth` does.
   Older versions of `asha-auto.py` could cause this by sending a raw HCI
   command while the kernel was connecting the second device (fixed: it now
   waits for the connection setup to finish). It also happens without
