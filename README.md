@@ -357,7 +357,33 @@ for the 1.6.x releases (the optional trim is not upstream).
 * *rate watchdog*: if one side stays at a steady 22–31 packets/s while the
   other runs at ~50/s, the links' events are colliding: it re-applies the
   parameters to the slow side only. Other rates are radio fades and are left
-  alone (an update during a fade can drop the link);
+  alone (an update during a fade can drop the link). It also waits while an
+  active LE scan runs (`bluetoothctl scan`, the desktop's Bluetooth settings
+  open): the scan keeps the radio busy and slows one side down by itself;
+* *device flags* (`--no-flags` disables): when `bluetoothd` starts while the
+  adapter is still off, it logs `Failed to add device ... Failed (0x03)` for
+  every paired device and never sets their device flags. Without the
+  *Address Resolution* flag the kernel does not give the controller the
+  device's identity key, so a device that advertises with a private address
+  (Nucleus 8) is filtered out and never reconnects by itself, until an active
+  scan or `systemctl restart bluetooth` with the adapter on. At start, after
+  every adapter power-on and every 5 minutes, the script checks the paired
+  ASHA devices (`btmgmt get-flags`) and sets Device Privacy and Address
+  Resolution where missing, as `bluetoothd` does when it can: the device
+  connects about a second later;
+* *credit starvation* (`--no-credit-fix` disables): the devices hand out LE
+  credits (8 when the audio channel opens) and return them as they consume
+  packets, so the host normally keeps a reserve of 4–8. Once, just after the
+  second processor joined, both kept the reserve at 0–2 for 11 minutes: each
+  side got ~25 packets/s, half the audio was dropped (noise on one side,
+  silence on the other), and only a new audio channel cleared it. The script
+  counts the credits of each audio channel it saw open; if, while streaming,
+  a side's reserve stays at most 3 with at most 2 packets waiting in the
+  controller (so neither the radio nor colliding links) and below 40 packets/s
+  for 5 s, it disconnects that device (`btmgmt disconnect`: it stays in the
+  kernel's auto-connect list and comes back in 1–2 s). With both sides starved,
+  the one that connected last goes first, the other 20 s later if it still
+  needs it; at most 4 times in 10 minutes;
 * optionally (`--channels`, see below) restricts the controller's channel map;
 * logs disconnections with their reason.
 
@@ -375,6 +401,8 @@ and becomes unnecessary once that is fixed:
 | Update with CE length at stream start | kernel sends the update with CE length 0 (see 3) | the kernel uses a CE length (our module parameter already does; the CE length series on linux-bluetooth) |
 | Parameters re-applied while idle (`--no-pre` disables) | devices ask for 30 ms / latency 5 when idle, so every stream starts with an update | already now with the rebuilt kernel module (`le_conn_ce_len`): use `--no-pre`. Without the module: once the update at stream start carries the CE length, or BlueZ sets the ASHA parameters at connection, as Android does |
 | Rate watchdog | controller placing the two links on top of each other, also when one side reconnects during a stream | the CE length is used when connections are created, and the running link is re-placed when the other side rejoins |
+| Device flags (`--no-flags` disables) | `bluetoothd` not setting the device flags when its Add Device fails at start (adapter still off), and the kernel then filtering a device with a private address out of the passive scan | `bluetoothd` adds the devices again (with their flags) when the adapter powers on, or the kernel does not use the accept list for a device whose key is not in the controller's resolving list (to be reported) |
+| Credit starvation (`--no-credit-fix` disables) | devices keeping the host's credit reserve near zero (seen once, both processors at once) | the cause is found (the kernel's credit count was verified correct) |
 | Channel map (`--channels`) | crowded 2.4 GHz band | nothing upstream: an optional local setting |
 | Stuck reconnection watch (`--unstick observe`, experimental: logs only) | a device that does not come back although it is on and in range, or BlueZ reporting a link the kernel no longer has (see Troubleshooting) | the kernel and BlueZ reconnect reliably (the cmd_sync bug in Upstream status is one known cause) |
 | Monitor, disconnection reasons, `--no-apply` | — | never: diagnostics |
@@ -509,7 +537,8 @@ that kernel only: after a kernel update, rebuild it.
 
 ### 4. Install the helper service
 
-`asha-auto.py` needs `btmon` and `hcitool` (`sudo dnf install bluez-deprecated`).
+`asha-auto.py` needs `btmon`, `btmgmt` (package `bluez`) and `hcitool`
+(`sudo dnf install bluez-deprecated`).
 
 ```bash
 sudo install -m 755 asha-auto.py /usr/local/sbin/asha-auto.py
@@ -583,7 +612,8 @@ Other options: `--ce 0` (comparison test without the CE length),
 `--no-pre` (do not touch the parameters while audio is stopped), `--timeout MS`,
 `--channels LIST`, `--quiet` (events only; used by the service), `--hci N`
 (with more than one adapter: the one to follow; default, the first adapter
-that is up, as `hcitool` does), `--unstick observe` (experimental: logs when
+that is up, as `hcitool` does), `--no-flags` and `--no-credit-fix` (turn off
+the two fixes above), `--unstick observe` (experimental: logs when
 one device of a pair stays away for a minute while the other is connected,
 or when BlueZ and the kernel disagree about a link, and checks with a 10 s
 LE scan whether the missing device is advertising; it only reports what a
@@ -619,9 +649,14 @@ and `journalctl --user -u wireplumber` for the corrections.
   as connected but `hcitool con` does not, or `hcitool con` shows it stuck in
   `state 5`, reset the adapter: `bluetoothctl power off && bluetoothctl power on`.
   If one device of a pair stays away although it is on and in range (switching
-  it off and on does not help), a short active scan (`bluetoothctl --timeout 15
-  scan le`) brought it back in some cases; otherwise
-  `sudo systemctl restart bluetooth` does.
+  it off and on does not help) and `journalctl -u bluetooth` shows
+  `Failed to add device ... Failed (0x03)` at the start of `bluetoothd`, its
+  device flags are missing (see 7: `asha-auto` sets them). By hand:
+  `sudo btmgmt --index 0 get-flags -t 1 ADDR` shows `Current Flags: 0x00000000`;
+  `sudo btmgmt --index 0 set-flags -f 0x06 -t 1 ADDR` brings the device back
+  within a second (`-t 2` for a random address). A short active scan
+  (`bluetoothctl --timeout 15 scan le`) or `sudo systemctl restart bluetooth`
+  with the adapter on also works.
   Older versions of `asha-auto.py` could cause this by sending a raw HCI
   command while the kernel was connecting the second device (fixed: it now
   waits for the connection setup to finish). It also happens without

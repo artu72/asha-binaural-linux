@@ -41,6 +41,44 @@
 # alone: they are radio problems (retransmissions), and a parameter update during
 # a radio fade can drop the link. The healthy side is never touched: re-applying
 # its parameters once dropped it (connection update never completed).
+# The watchdog stays quiet during an active LE scan (bluetoothctl scan, GNOME's
+# Bluetooth panel, the probe of --unstick) and WD_SCAN_QUIET s after it: such a
+# scan keeps the controller listening almost all the time (11.25 ms window every
+# 11.25 ms), one side may drop to ~28/s for its duration, and that is not a
+# collision (an update sent then changed nothing).
+#
+# Device flags (on by default, --no-flags to disable): when bluetoothd starts
+# while the adapter is still off, its MGMT Add Device fails ("Failed to add
+# device ... Failed (0x03)") and it never sends the device flags. Without the
+# Address Resolution flag the kernel does not load the device's IRK into the
+# controller's resolving list, while it still puts its identity address in the
+# accept list: a device that advertises with a resolvable private address (a
+# Nucleus 8) is then filtered out by the controller and never reconnects by
+# itself, until an active scan (which does not use the accept list) or a
+# restart of bluetooth with the adapter on. At start, after every HCI Reset
+# (adapter powered on) and every FLAGS_PERIOD s the script reads the flags of
+# the paired ASHA devices (btmgmt get-flags) and, if Address Resolution is
+# missing, sets Device Privacy and Address Resolution, as bluetoothd does when
+# its Add Device succeeds. No disconnection: a missing device connects about a
+# second later.
+#
+# Credit starvation (on by default, --no-credit-fix to disable): the devices
+# give the host LE credits (8 when the audio channel opens) and return them as
+# they consume packets, so the host normally has a reserve of 4-8. Once (30/12)
+# both processors, just after the second one joined, kept the reserve at 0-2
+# for 11 minutes: every packet had to wait for the credit of the one before,
+# each side got ~25 packets/s, half the audio was dropped, and only a new
+# channel (reconnection) cleared it. The script counts the credits of each audio
+# channel it saw open (initial credits + credits returned - packets sent, the
+# same count as the kernel's) and the packets still in the controller. If, while
+# streaming, a side's reserve stays at most STARVE_BAL with at most
+# STARVE_INFLIGHT packets in the controller (so it is not the radio, nor
+# colliding links) and fewer than STARVE_RATE packets/s for STARVE_SECS s, it
+# disconnects that device (MGMT Disconnect: BlueZ keeps it auto-connected and it
+# comes back in 1-2 s with a new channel). With two sides starved, the one that
+# connected last goes first (the other one is usually the leader of the audio
+# set), then the other one STARVE_GAP s later if it is still starved. At most
+# STARVE_MAX repairs every STARVE_WINDOW s.
 #
 # If the kernel already sends BlueZ's update with the same CE length (patched
 # bluetooth.ko with le_conn_ce_len=6, see patches/), the script sees from the
@@ -93,7 +131,7 @@
 # too, to see whether scanning disturbs the audio. No scan with --no-apply or
 # with more than one adapter (bluetoothctl scans on its default one).
 #
-# Requires btmon, bluetoothctl, busctl and hcitool (Fedora: bluez, bluez-deprecated) and root.
+# Requires btmon, btmgmt, bluetoothctl, busctl and hcitool (Fedora: bluez, bluez-deprecated) and root.
 import argparse, json, os, re, struct, subprocess, tempfile, threading, time, collections
 
 ap = argparse.ArgumentParser()
@@ -116,6 +154,10 @@ ap.add_argument("--hci", type=int, metavar="N",
 ap.add_argument("--unstick", choices=["observe"],
                 help="watch for devices that do not reconnect (observe: log and probe with a short LE scan, "
                      "never reset anything)")
+ap.add_argument("--no-flags", action="store_true",
+                help="do not give paired ASHA devices back the Address Resolution flag (see the header)")
+ap.add_argument("--no-credit-fix", action="store_true",
+                help="do not reconnect a device that keeps the host short of LE credits (see the header)")
 args = ap.parse_args()
 
 def parse_channels(spec):
@@ -214,6 +256,34 @@ SCAN_GAP = 60.0         # s at least between two scans
 SCAN_REPEAT = 600.0     # s between the periodic scans for one missing device
 SCAN_PERIODIC = 3       # periodic scans for one missing device (stream starts add more)
 SCAN_STREAM_DELAY = 10.0  # s after a stream starts with a device missing before scanning
+# active LE scans (see the header, rate watchdog)
+scan_active_cfg = False                      # the last LE Set (Extended) Scan Parameters asked for an active scan
+active_scan = False                          # an active LE scan is running (anyone's)
+active_scan_end = -1e9                       # when the last one stopped
+WD_SCAN_QUIET = 1.0     # s after an active scan before the watchdog looks again
+# device flags (see the header)
+FLAG_DEVICE_PRIVACY = 0x02; FLAG_ADDRESS_RESOLUTION = 0x04
+flags_at = 0.0                               # check the device flags at this time (None: periodic only)
+FLAGS_SETTLE = 3.0      # s after an HCI Reset (adapter powered on) before checking
+FLAGS_PERIOD = 300.0    # s between periodic checks
+# credit starvation (see the header)
+addrs = {}                                   # handle -> address (from hcitool con)
+conn_time = {}                               # handle -> when its connection completed (seen by this script)
+acl_out = collections.Counter()              # handle -> ACL packets sent since its connection
+acl_done = collections.Counter()             # handle -> ACL packets completed since its connection
+coc = {}                                     # handle -> [remote CID, credit reserve, max reserve this second]
+coc_req = {}                                 # (handle, ident) -> time of an LE Credit Based Connection Request
+starve = collections.Counter()               # handle -> consecutive starved seconds
+starve_dev = {}                              # address -> time of its last repair
+starve_log = collections.deque()             # times of all repairs
+STARVE_BAL = 3          # credits: a reserve at most this high for a whole second counts (healthy: 5-8)
+STARVE_INFLIGHT = 2     # packets in the controller at most (more: radio or colliding links)
+STARVE_RATE = 40        # packets/s below which the side is starved
+STARVE_SECS = 5         # consecutive starved seconds before the repair
+STARVE_GAP = 20.0       # s between two repairs
+STARVE_DEV_GAP = 120.0  # s between two repairs of the same device
+STARVE_MAX = 4; STARVE_WINDOW = 600.0
+starve_limit_noted = False
 
 
 def hci_opt():
@@ -268,6 +338,7 @@ def refresh_names():
                     if h not in cur_asha and h not in others and h not in last_tx:
                         log("%s(%d): not an ASHA device, its parameters are left alone" % (cur[h], h))
                 names.clear(); names.update(cur)
+                addrs.clear(); addrs.update((h, a) for h, a in conns)
                 asha.clear(); asha.update(cur_asha)
                 others.clear(); others.update(h for h in cur if h not in cur_asha)
         except Exception:
@@ -374,12 +445,137 @@ def applier():
             send_update(h)
 
 
-def watchdog():
+def collision_check(now, streaming):
+    """Rate watchdog (see the header), with the lock held: the handle to update, or None."""
     global wd_attempts, wd_last
+    if args.no_apply or len(streaming) != 2 or pending:
+        return None
+    a, b = streaming
+    ha, hb = rate_hist[a], rate_hist[b]
+    if len(ha) < 3 or len(hb) < 3:
+        return None
+    def slow(hist):
+        return all(WD_LOW <= v <= WD_HIGH for v in hist) and max(hist) - min(hist) <= WD_SPREAD
+    def good(hist):
+        return min(hist) >= WD_GOOD
+    if slow(ha) and good(hb):
+        slow_h, fast_h = a, b
+    elif slow(hb) and good(ha):
+        slow_h, fast_h = b, a
+    else:
+        return None
+    if wd_attempts >= WD_MAX or now - wd_last < WD_COOLDOWN:
+        return None
+    wd_attempts += 1; wd_last = now
+    log("%s(%d) at %s packets/s while %s(%d) at %s: connection events colliding, "
+        "re-applying parameters to %s(%d) (attempt %d/%d)"
+        % (names.get(slow_h, "?"), slow_h, "/".join(map(str, rate_hist[slow_h])),
+           names.get(fast_h, "?"), fast_h, "/".join(map(str, rate_hist[fast_h])),
+           names.get(slow_h, "?"), slow_h, wd_attempts, WD_MAX))
+    rate_hist[a].clear(); rate_hist[b].clear()
+    return slow_h
+
+
+def starvation_check(now, streaming):
+    """Credit starvation (see the header), with the lock held, once a second:
+    the handle to reconnect, or None."""
+    starved = []
+    for h in list(starve):
+        if h not in streaming:
+            del starve[h]
+    for h in streaming:
+        c = coc.get(h)
+        if c is None or h not in conn_time or not rate_hist[h]:
+            continue                             # channel or link opened before this script started
+        inflight = acl_out[h] - acl_done[h]
+        rate = rate_hist[h][-1]
+        if rate < STARVE_RATE and c[2] <= STARVE_BAL and inflight <= STARVE_INFLIGHT:
+            starve[h] += 1
+            if starve[h] == STARVE_SECS:
+                log("%s(%d): short of LE credits for %d s: reserve at most %d, packets in the controller %d, "
+                    "%d packets/s (the device returns credits only for what it receives; not the radio)"
+                    % (names.get(h, "?"), h, STARVE_SECS, c[2], inflight, rate))
+            if starve[h] >= STARVE_SECS:
+                starved.append(h)
+        else:
+            starve.pop(h, None)
+    for c in coc.values():
+        c[2] = c[1]                              # the next second starts from the current reserve
+    if not starved:
+        return None
+    global starve_limit_noted
+    while starve_log and now - starve_log[0] > STARVE_WINDOW:
+        starve_log.popleft()
+    if len(starve_log) < STARVE_MAX:
+        starve_limit_noted = False
+    if starve_log and now - starve_log[-1] < STARVE_GAP:
+        return None
+    for h in sorted(starved, key=lambda k: conn_time[k], reverse=True):   # the one connected last first
+        a = addrs.get(h)
+        if a is None or now - starve_dev.get(a, -1e9) < STARVE_DEV_GAP:
+            continue
+        if len(starve_log) >= STARVE_MAX:
+            if not starve_limit_noted:
+                starve_limit_noted = True
+                log("credit starvation: already %d reconnections in %.0f min, leaving it alone"
+                    % (STARVE_MAX, STARVE_WINDOW / 60))
+            return None
+        if args.no_apply or args.no_credit_fix:
+            if starve[h] == STARVE_SECS:
+                log("%s(%d): would reconnect it for a new audio channel [%s]"
+                    % (names.get(h, "?"), h, "--no-apply" if args.no_apply else "--no-credit-fix"))
+            return None
+        starve_dev[a] = now; starve_log.append(now); starve.pop(h, None)
+        others_starved = [k for k in starved if k != h]
+        log("%s(%d): reconnecting it for a new audio channel (repair %d/%d in %.0f min)%s"
+            % (names.get(h, "?"), h, len(starve_log), STARVE_MAX, STARVE_WINDOW / 60,
+               "; %s also starved, next if it stays so" % ", ".join("%s(%d)" % (names.get(k, "?"), k)
+                                                                    for k in others_starved)
+               if others_starved else ""))
+        return h
+    return None
+
+
+def btmgmt(*argv):
+    """btmgmt on the followed adapter: its output without colour codes ('' on error,
+    None if btmgmt is not installed)."""
+    try:
+        out = subprocess.run(["btmgmt", "--index", str(hci_idx)] + list(argv), capture_output=True,
+                             text=True, stdin=subprocess.DEVNULL, timeout=10).stdout
+    except FileNotFoundError:
+        return None
+    except Exception:
+        return ""
+    return re.sub(r"\x1b\[[0-9;]*m", "", out)
+
+
+LE_TYPE = {"public": "1", "random": "2"}     # BlueZ AddressType -> btmgmt -t
+
+
+def reconnect(h, a):
+    """MGMT Disconnect: the kernel keeps the device in its auto-connect list (a D-Bus
+    Disconnect would make BlueZ drop it until the next Connect), so it comes back."""
+    try:
+        _powered, _n, devs = bluez_state()
+    except Exception:
+        devs = {}
+    t = LE_TYPE.get((devs.get(a) or (None, None, None))[2])
+    if t is None:
+        log("%s(%d): address type unknown to BlueZ, not reconnecting it" % (lbl(a), h))
+        return
+    out = btmgmt("disconnect", "-t", t, a)
+    if out is None:
+        log("%s(%d): btmgmt not found (package bluez), cannot reconnect it" % (lbl(a), h))
+    elif "failed" in out.lower():
+        log("%s(%d): disconnect FAILED: %s" % (lbl(a), h, out.strip().splitlines()[-1]))
+
+
+def watchdog():
+    scan_noted = False
     while True:
         time.sleep(1)
         now = time.monotonic()
-        todo = None
+        todo = fix = None
         with lock:
             for h, t in list(pending.items()):
                 if now - t >= PENDING_MAX:
@@ -395,32 +591,27 @@ def watchdog():
             for h in streaming:
                 rate_hist[h].append(rate_cnt[h])
             rate_cnt.clear()
-            if args.no_apply or len(streaming) != 2 or pending:
+            if scanning or active_scan or now - active_scan_end < WD_SCAN_QUIET:
+                # an active LE scan takes the radio: low rates now are neither colliding links
+                # nor credit starvation (see the header)
+                slow = ["%s(%d) at %d/s" % (names.get(h, "?"), h, rate_hist[h][-1])
+                        for h in streaming if rate_hist[h][-1] < WD_GOOD]
+                if slow and not scan_noted:
+                    scan_noted = True
+                    log("%s during an active LE scan: the scan takes the radio, left alone" % ", ".join(slow))
+                for h in streaming:
+                    rate_hist[h].clear()
+                starve.clear()
+                for c in coc.values():
+                    c[2] = c[1]
                 continue
-            a, b = streaming
-            ha, hb = rate_hist[a], rate_hist[b]
-            if len(ha) < 3 or len(hb) < 3:
-                continue
-            def slow(hist):
-                return all(WD_LOW <= v <= WD_HIGH for v in hist) and max(hist) - min(hist) <= WD_SPREAD
-            def good(hist):
-                return min(hist) >= WD_GOOD
-            if slow(ha) and good(hb):
-                slow_h, fast_h = a, b
-            elif slow(hb) and good(ha):
-                slow_h, fast_h = b, a
-            else:
-                continue
-            if wd_attempts >= WD_MAX or now - wd_last < WD_COOLDOWN:
-                continue
-            todo = slow_h
-            wd_attempts += 1; wd_last = now
-            log("%s(%d) at %s packets/s while %s(%d) at %s: connection events colliding, "
-                "re-applying parameters to %s(%d) (attempt %d/%d)"
-                % (names.get(slow_h, "?"), slow_h, "/".join(map(str, rate_hist[slow_h])),
-                   names.get(fast_h, "?"), fast_h, "/".join(map(str, rate_hist[fast_h])),
-                   names.get(todo, "?"), todo, wd_attempts, WD_MAX))
-            rate_hist[a].clear(); rate_hist[b].clear()
+            scan_noted = False
+            fix = starvation_check(now, streaming)
+            if fix is None:
+                todo = collision_check(now, streaming)
+            fix_addr = addrs.get(fix)
+        if fix is not None:
+            reconnect(fix, fix_addr)
         if todo is not None:
             send_update(todo)
 
@@ -466,7 +657,7 @@ def dur(s):
 
 def bluez_state():
     """(followed adapter powered, number of adapters, paired ASHA devices on it:
-    address -> (BlueZ connected, HiSyncId or None)), from BlueZ's object tree."""
+    address -> (BlueZ connected, HiSyncId or None, AddressType)), from BlueZ's object tree."""
     out = subprocess.run(["busctl", "--json=short", "call", "org.bluez", "/",
                           "org.freedesktop.DBus.ObjectManager", "GetManagedObjects"],
                          capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=5).stdout
@@ -483,8 +674,70 @@ def bluez_state():
         if not prop("Paired") or ASHA_UUID not in [u.lower() for u in prop("UUIDs", [])]:
             continue
         sync = objs.get(path + "/asha", {}).get("org.bluez.MediaEndpoint1", {}).get("HiSyncId", {}).get("data")
-        devs[prop("Address", "").upper()] = (bool(prop("Connected")), tuple(sync) if sync else None)
+        devs[prop("Address", "").upper()] = (bool(prop("Connected")), tuple(sync) if sync else None,
+                                             prop("AddressType"))
     return powered, n_adapters, devs
+
+
+def flags_keeper():
+    """Device flags (see the header): give paired ASHA devices back Address Resolution."""
+    global flags_at
+    last = -1e9
+    noted = {}                                   # address -> last state logged ("unreadable", "would", "failed")
+    while True:
+        time.sleep(1)
+        now = time.monotonic()
+        with lock:
+            due = flags_at is not None and now >= flags_at
+            if due:
+                flags_at = None
+        if hci_idx is None or not (due or now - last >= FLAGS_PERIOD):
+            continue
+        last = now
+        try:
+            powered, _n, devs = bluez_state()
+        except Exception:
+            continue                             # BlueZ not running (e.g. restarting): next time
+        if not powered:
+            continue
+        for a, (_conn, _sync, atype) in sorted(devs.items()):
+            t = LE_TYPE.get(atype)
+            if t is None:
+                continue
+            out = btmgmt("get-flags", "-t", t, a)
+            if out is None:
+                log("btmgmt not found (package bluez): device flags not checked")
+                return
+            m = re.search(r"Supported Flags:\s*0x([0-9a-fA-F]+)\s+Current Flags:\s*0x([0-9a-fA-F]+)", out)
+            if not m:
+                if noted.get(a) != "unreadable":
+                    noted[a] = "unreadable"
+                    last_line = (out.strip().splitlines() or ["no output"])[-1]
+                    log("%s: cannot read its device flags (btmgmt get-flags: %s)" % (lbl(a), last_line))
+                continue
+            sup, cur = int(m.group(1), 16), int(m.group(2), 16)
+            if not sup & FLAG_ADDRESS_RESOLUTION or cur & FLAG_ADDRESS_RESOLUTION:
+                noted.pop(a, None)
+                continue
+            want = cur | (sup & (FLAG_DEVICE_PRIVACY | FLAG_ADDRESS_RESOLUTION))
+            why = ("device flags 0x%02x, without Address Resolution (bluetoothd could not add it to the kernel, "
+                   "e.g. it started with the adapter off): if it advertises with a private address, the "
+                   "controller filters it out and it does not reconnect by itself" % cur)
+            if args.no_apply:
+                if noted.get(a) != "would":
+                    noted[a] = "would"
+                    log("%s: %s; would set 0x%02x [--no-apply]" % (lbl(a), why, want))
+                continue
+            btmgmt("set-flags", "-f", "0x%x" % want, "-t", t, a)
+            m = re.search(r"Current Flags:\s*0x([0-9a-fA-F]+)", btmgmt("get-flags", "-t", t, a) or "")
+            done = m is not None and int(m.group(1), 16) & FLAG_ADDRESS_RESOLUTION
+            if done or noted.get(a) != "failed":
+                log("%s: %s; set 0x%02x -> %s" % (lbl(a), why, want,
+                    "done" if done else "FAILED (now %s)" % ("0x" + m.group(1) if m else "unreadable")))
+            if done:
+                noted.pop(a, None)
+            else:
+                noted[a] = "failed"
 
 
 def kernel_summary(a, ep, now):
@@ -554,12 +807,12 @@ def observer():
                             % (lbl(a), dur(now - ep["since"])))
                 miss.clear(); odd.clear()
                 continue
-            for a, (_conn, sync) in devs.items():
+            for a, (_conn, sync, _t) in devs.items():
                 if sync:
                     sync_ids[a] = sync
 
             # BlueZ and the kernel disagree about a link
-            for a, (conn, _sync) in devs.items():
+            for a, (conn, _sync, _t) in devs.items():
                 kind = "A" if conn and a not in links else "K" if a in links and not conn else None
                 o = odd.get(a)
                 if kind is None:
@@ -588,7 +841,7 @@ def observer():
                         log("%s: connected again after %s missing (%d scans, seen in %d)%s"
                             % (lbl(a), dur(now - ep["since"]), ep["scans"], ep["seen"], after))
             due = []
-            for a, (conn, _sync) in devs.items():
+            for a, (conn, _sync, _t) in devs.items():
                 if a in links or conn:
                     continue
                 mates = [b for b in devs if b != a and b in links
@@ -658,7 +911,7 @@ def handle_event(d):
     if code == 0x13 and len(d) >= 3:                        # Number of Completed Packets
         for i in range(d[2]):
             h, c = struct.unpack("<HH", d[3 + 4 * i:7 + 4 * i])
-            ok[h & 0x0fff] += c
+            ok[h & 0x0fff] += c; acl_done[h & 0x0fff] += c
             if scanning:
                 scan_ok[h & 0x0fff] += c
     elif code == 0x05 and len(d) >= 6:                      # Disconnection Complete
@@ -670,6 +923,9 @@ def handle_event(d):
         ours_now.discard(h); pre_due.pop(h, None); pre_hist.pop(h, None); sup_tries.pop(h, None)
         # the handle can be reused by the next connection: forget this link
         last_cmd.pop(h, None); asha.discard(h); others.discard(h)
+        coc.pop(h, None); conn_time.pop(h, None); starve.pop(h, None); acl_out.pop(h, None); acl_done.pop(h, None)
+        for k in [k for k in coc_req if k[0] == h]:
+            del coc_req[k]
     elif code == 0x3e and len(d) >= 3:
         sub = d[2]
         if sub == 0x03 and len(d) >= 12:                    # LE Connection Update Complete
@@ -731,6 +987,8 @@ def handle_event(d):
             if d[3] == 0:
                 h = struct.unpack("<H", d[4:6])[0] & 0x0fff
                 o = 14 if sub == 0x01 else 26
+                conn_time[h] = time.monotonic(); coc.pop(h, None)
+                acl_out.pop(h, None); acl_done.pop(h, None)      # packet counts start with the link
                 if len(d) >= o + 6:
                     iv, lat, to = struct.unpack("<HHH", d[o:o + 6])
                     params[h] = (iv * 1.25, lat, to * 10)
@@ -750,12 +1008,14 @@ fifo = os.path.join(tmpdir, "btmon.fifo")
 os.mkfifo(fifo)
 p = subprocess.Popen(["btmon", "-w", fifo], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 for fn in ((refresh_names, applier, watchdog) + (() if args.quiet else (printer,))
-           + ((observer,) if args.unstick else ())):
+           + ((observer,) if args.unstick else ()) + (() if args.no_flags else (flags_keeper,))):
     threading.Thread(target=fn, daemon=True).start()
 log("started: %s%s" % ("monitor only" if args.no_apply else
     "applying %.2f ms, latency %d, timeout %d ms, CE %.2f ms at stream start (fallback %.1f s)"
     % (args.interval, args.latency, args.timeout, args.ce, args.delay),
-    "; watching for stuck reconnections (observe only)" if args.unstick else ""))
+    "; watching for stuck reconnections (observe only)" if args.unstick else "")
+    + ("; keeping Address Resolution on paired ASHA devices" if not args.no_flags and not args.no_apply else "")
+    + ("; reconnecting devices short of LE credits" if not args.no_credit_fix and not args.no_apply else ""))
 
 try:
     with open(fifo, "rb", buffering=0) as f:
@@ -772,6 +1032,16 @@ try:
                     h = struct.unpack("<H", d[0:2])[0] & 0x0fff
                     pb = (d[1] >> 4) & 0x3
                     cid = struct.unpack("<H", d[6:8])[0]
+                    acl_out[h] += 1                               # every HCI packet: completions count them
+                    c = coc.get(h)
+                    if c is not None and pb != 1 and cid == c[0]:
+                        c[1] -= 1                                 # a K-frame spends one LE credit
+                    if pb != 1 and cid == 0x0005 and len(d) >= 14:
+                        if d[8] == 0x14:                          # LE Credit Based Connection Request
+                            coc_req[(h, d[9])] = now
+                        elif d[8] == 0x06 and c is not None \
+                                and struct.unpack("<H", d[12:14])[0] == c[0]:
+                            coc.pop(h, None)                      # we close the audio channel
                     if pb != 1 and cid >= 0x40 and ilen >= 100:
                         tx[h] += 1; rate_cnt[h] += 1
                         if scanning:
@@ -805,17 +1075,42 @@ try:
                         if len(d) >= o + 6:
                             create_addr = fmt_addr(d[o:o + 6])
                             n_creates[create_addr] += 1; n_create_all += 1
+                    elif opc == 0x200b and len(d) >= 4:           # LE Set Scan Parameters: LE_Scan_Type
+                        scan_active_cfg = d[3] == 0x01
+                    elif opc == 0x2041 and len(d) >= 7:           # LE Set Extended Scan Parameters: first PHY's type
+                        scan_active_cfg = d[6] == 0x01
                     elif opc in (0x200c, 0x2042) and len(d) >= 4:  # LE Set (Extended) Scan Enable
                         scan_on = (d[3], now)
+                        if d[3] and scan_active_cfg:
+                            active_scan = True
+                        elif active_scan:
+                            active_scan = False; active_scan_end = now
                     elif opc == 0x0c03:                           # HCI Reset: the channel map is lost
                         create_since = None
                         if CHMAP is not None and not args.no_apply:
                             chmap_due = True; chmap_at = now + RESET_SETTLE
+                        if active_scan:
+                            active_scan = False; active_scan_end = now
+                        coc.clear(); coc_req.clear()
+                        flags_at = now + FLAGS_SETTLE             # adapter powered on: check the device flags
                 elif op == 5 and len(d) >= 16:                    # ACL RX: credits
                     h = struct.unpack("<H", d[0:2])[0] & 0x0fff
                     cid = struct.unpack("<H", d[6:8])[0]
+                    c = coc.get(h)
                     if cid == 0x0005 and d[8] == 0x16:
-                        cr[h] += struct.unpack("<H", d[14:16])[0]
+                        n = struct.unpack("<H", d[14:16])[0]
+                        cr[h] += n
+                        if c is not None and struct.unpack("<H", d[12:14])[0] == c[0]:
+                            c[1] += n; c[2] = max(c[2], c[1])
+                    elif cid == 0x0005 and d[8] == 0x15 and len(d) >= 22 \
+                            and coc_req.pop((h, d[9]), None) is not None:
+                        # LE Credit Based Connection Response: Destination CID, MTU, MPS, credits, result
+                        dcid, _mtu, _mps, credits, result = struct.unpack("<HHHHH", d[12:22])
+                        if result == 0:
+                            coc[h] = [dcid, credits, credits]
+                    elif cid == 0x0005 and d[8] == 0x06 and c is not None \
+                            and struct.unpack("<H", d[14:16])[0] == c[0]:
+                        coc.pop(h, None)                          # the device closes the audio channel
                 elif op == 17 and scanning and len(d) >= 14 \
                         and struct.unpack("<H", d[4:6])[0] == 0x0012:
                     # MGMT Device Found (cookie, event code, address, type, RSSI...):
