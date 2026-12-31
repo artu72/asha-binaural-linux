@@ -12,7 +12,7 @@ well once a few PipeWire fixes are in place. With **two** devices (left + right)
 it did not work in practice: one side received only half of the audio packets,
 a side could stall for good, and even when both sides received everything, left
 and right drifted out of sync. This repository documents why, and provides the
-fixes (two kernel patches, seven PipeWire patches) and a small helper service that
+fixes (three kernel patches, seven PipeWire patches) and a small helper service that
 make binaural streaming work.
 
 > **Status: experimental.** Tested on one setup (see below), by a bilateral
@@ -48,7 +48,7 @@ make binaural streaming work.
 |---|---|
 | Devices | Cochlear Nucleus 7 (left) + Cochlear Nucleus 8 (right), same HiSyncId |
 | OS | Fedora 45, kernel 7.3.11, Secure Boot enabled. We have used every 7.3 update from 7.3.6 to 7.3.11, rebuilding the module each time: the patches applied unchanged (only line offsets) and we have seen no regressions so far |
-| Kernel Bluetooth | `bluetooth.ko` rebuilt with the two patches in `patches/` (signed for Secure Boot); since 31 Dec 2026 also with mainline commit [a2de9855e7e0](https://git.kernel.org/torvalds/c/a2de9855e7e084af700dfe0bd21e2d265ab7d014), the fix for stuck reconnections (see Upstream status) |
+| Kernel Bluetooth | `bluetooth.ko` rebuilt with the three patches in `patches/` (signed for Secure Boot); the third, mainline commit [a2de9855e7e0](https://git.kernel.org/torvalds/c/a2de9855e7e084af700dfe0bd21e2d265ab7d014) (the fix for stuck reconnections, see Upstream status), since 31 Dec 2026 |
 | BlueZ | 5.88, `Experimental = true`. The results below were measured with the unmodified Fedora package. Since 10 Dec 2026 we run it with our crash fix (see Upstream status), which does not touch streaming, and since 12 Dec with the ASHA code of BlueZ master backported, to test cochcoder's RFC. Neither is required |
 | PipeWire | 1.6.12 + the seven patches in `patches/` (backport, ASHA code of master, MR !3234, MR !3249, MR !3254, hardware volume, MR !3281) |
 | Bluetooth adapter | Intel AX210 (PCIe/M.2, USB `8087:0032`) |
@@ -503,6 +503,7 @@ tar xf linux-${V%%-*}.tar.xz linux-${V%%-*}/net/bluetooth
 cd linux-${V%%-*}
 patch -p1 < /path/to/asha-binaural-linux/patches/linux-7.3-l2cap-le-credits-ident0.patch
 patch -p1 < /path/to/asha-binaural-linux/patches/linux-7.3-le-conn-update-ce-len.patch
+patch -p1 < /path/to/asha-binaural-linux/patches/linux-7.3-hci-event-unrelated-replies.patch  # until your kernel has a2de9855e7e0
 make -C /lib/modules/$(uname -r)/build M=$PWD/net/bluetooth modules -j$(nproc)
 ```
 
@@ -662,7 +663,8 @@ and `journalctl --user -u wireplumber` for the corrections.
   command while the kernel was connecting the second device (fixed: it now
   waits for the connection setup to finish). It also happens without
   `asha-auto.py`, because of a kernel bug that is fixed in mainline but not
-  yet in a released kernel (see Upstream status).
+  yet in a released kernel (see Upstream status; the fix is the third patch
+  of step 3 in Installation).
 * **`asha-auto.py` shows `TX 0` and the link is stable**: the device is
   connected, but no audio is being sent to it (the script only watches, it does
   not play anything). Check that `Experimental = true` is set in
@@ -746,7 +748,7 @@ works around it).
 |---|---|---|
 | Linux kernel | LE Flow Control Credit with identifier 0 dropped (stalls) | **in mainline** as [215f422f72f0](https://git.kernel.org/torvalds/c/215f422f72f00342ff8c2339553d13f6ae189078) ([PATCH v2](https://lore.kernel.org/linux-bluetooth/20261208-l2cap-le-credits-ident0-v2-1-780a8b035007@gmail.com/); bluetooth-next 8 Dec 2026, net-next 9 Dec, mainline 22 Dec): it will be in Linux 7.5. It has a `Fixes:` tag, so it is a candidate for the stable kernels. Until your distribution kernel has it, rebuild the module |
 | Linux kernel | CE length 0 in LE Connection Update; no way for BlueZ to request a CE length, or a connection interval for a link that is already up | our [PATCH RFC v2](https://lore.kernel.org/linux-bluetooth/20261210-le-conn-ce-len-v2-1-a15b9d02a44d@gmail.com/) (10 Dec 2026) is withdrawn in favour of cochcoder's two series: [RFC v8](https://lore.kernel.org/linux-bluetooth/20261218232240.784882-1-cochcoder@proton.me/) (18 Dec 2026: per-device CE length and a temporary interval preference, both through mgmt; no BlueZ user yet) and "Live LE interval requests" [RFC v3](https://lore.kernel.org/linux-bluetooth/20261220003017.853093-1-cochcoder@proton.me/) (20 Dec 2026: an mgmt command that changes the interval of a live link), which worked here with cochcoder's BlueZ RFC v4 on Nucleus 7 + 8 ([results](https://lore.kernel.org/linux-bluetooth/6b217b3eabf3f2f15a00d9d0bd570cdcf1caf926.camel@gmail.com/)). Under discussion: the maintainer is concerned about other devices sharing the controller; our keyboard/mouse test (see Troubleshooting) is in the thread, and the interval preference is meant for the case it found (a keyboard at an interval that does not fit 20 ms) |
-| Linux kernel | BlueZ shows a device as connected while the kernel has no link, or the adapter stops reporting new connections (`state 5`): the Command Complete of another command ends the wait of a running synchronous HCI command | reported on linux-bluetooth on 11 Dec 2026 ([BUG](https://lore.kernel.org/linux-bluetooth/6530efe818eb4ebbd3b50ef77615373e73862a3c.camel@gmail.com/)); **fixed in mainline** by Pavel Shpakovskiy's [a2de9855e7e0](https://git.kernel.org/torvalds/c/a2de9855e7e084af700dfe0bd21e2d265ab7d014) ("Bluetooth: hci_event: keep unrelated replies from waking event waiters", bluetooth-next 17 Dec 2026, written for a similar case), which has a `Fixes:` tag. Tested here on 7.3.11 (31 Dec 2026), with the reproducer of the report: 10 connections dropped in 8 power cycles without it, none in 20 with it; results posted in the thread. Until your kernel has it: workaround in Troubleshooting ("A device does not reconnect") |
+| Linux kernel | BlueZ shows a device as connected while the kernel has no link, or the adapter stops reporting new connections (`state 5`): the Command Complete of another command ends the wait of a running synchronous HCI command | reported on linux-bluetooth on 11 Dec 2026 ([BUG](https://lore.kernel.org/linux-bluetooth/6530efe818eb4ebbd3b50ef77615373e73862a3c.camel@gmail.com/)); **fixed in mainline** by Pavel Shpakovskiy's [a2de9855e7e0](https://git.kernel.org/torvalds/c/a2de9855e7e084af700dfe0bd21e2d265ab7d014) ("Bluetooth: hci_event: keep unrelated replies from waking event waiters", bluetooth-next 17 Dec 2026, written for a similar case), which has a `Fixes:` tag. Tested here on 7.3.11 (31 Dec 2026), with the reproducer of the report: 10 connections dropped in 8 power cycles without it, none in 20 with it; results posted in the thread. Until your kernel has it, add it to the rebuilt module (`patches/linux-7.3-hci-event-unrelated-replies.patch`, Installation step 3), or use the workaround in Troubleshooting ("A device does not reconnect") |
 | Linux kernel, BlueZ | when `bluetoothd` starts with the adapter off (Bluetooth switched off in the desktop at boot), MGMT Add Device fails for every paired device, the device flags are never set, and a device that advertises with a private address (Nucleus 8) does not reconnect | reported on linux-bluetooth on 31 Dec 2026 ([BUG] "MGMT Add Device fails while the controller is off"), with three possible fixes: Add Device on a powered-off controller as documented, no accept list for a device whose key is missing from the resolving list, or the flags set by `bluetoothd` regardless of Add Device, which BlueZ master already does (66f54eda3, not tested here). Meanwhile `asha-auto.py` sets the flags (see 7) |
 | Linux kernel | TP-Link UB500 (RTL8761BU): 27-byte LE packets, no ASHA audio | cochcoder's [PATCH v6](https://lore.kernel.org/linux-bluetooth/20261220002447.835582-1-cochcoder@proton.me/) (20 Dec 2026), tested here ([results](https://lore.kernel.org/linux-bluetooth/76561475b84a2791eceb2bc7110f674f28a5ec8f.camel@gmail.com/)): one Nucleus 7 clean, Nucleus 7 + 8 with dropouts (see the adapter table) |
 | BlueZ | `bluetoothd` crashes (use-after-free) when a connected ASHA device is blocked or removed | [PATCH BlueZ](https://lore.kernel.org/linux-bluetooth/20261210-asha-endpoint-unregister-v1-1-8245d288c045@gmail.com/) "asha: Unregister endpoint when removing device" (10 Dec 2026), **applied** to BlueZ master on 11 Dec 2026 as [4292e8c5b41b](https://git.kernel.org/pub/scm/bluetooth/bluez.git/commit/?id=4292e8c5b41b); expected in the next BlueZ release after 5.88 |
@@ -792,6 +794,7 @@ With hearing devices, please open an issue with:
 | `patches/legacy/pipewire-1.6.12-asha-seq-sync-v10.patch` | earlier left/right synchronisation (superseded) |
 | `patches/linux-7.3-l2cap-le-credits-ident0.patch` | accept LE credits with identifier 0 |
 | `patches/linux-7.3-le-conn-update-ce-len.patch` | `bluetooth.le_conn_ce_len` module parameter |
+| `patches/linux-7.3-hci-event-unrelated-replies.patch` | keep the Command Complete of an unrelated command from ending the wait of a synchronous HCI command (stuck reconnections); mainline commit a2de9855e7e0 by Pavel Shpakovskiy, unchanged |
 
 ## License
 
