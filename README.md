@@ -81,6 +81,7 @@ able to carry that over LE.
 
 | Adapter | LE ACL buffer | USB ID | Result | Notes |
 |---|---|---|---|---|
+| Intel AX200 | 251 × 3 | `8087:0029` | **Suitable** (`asha-check.py`) | Tester report (Nobara); not tried with devices. 3 LE buffers, like the AX201 |
 | Intel AX201 | 251 × 3 | `8087:0026` | **Suitable** (`asha-check.py`) | Tester report (Intel NUC10i7FNH); not tried with devices. It has 3 LE buffers, the AX210 has 6 |
 | Intel AX210 | 251 × 6 | `8087:0032` | **Works** | Our setup, Nucleus 7 + Nucleus 8 (see [Tested setup](#tested-setup)) |
 | Intel AX211 | 251 × ? | `8087:0033` | **Suitable** (`asha-check.py`) | Tester report (Ubuntu 26.04): one Nucleus 7 plays, then breaks up after about 30 s because that kernel lacks the identifier-0 fix ([section 2](#2-the-kernel-drops-le-credits-with-identifier-0-stalls)), not because of the adapter. Not tried yet with the fix |
