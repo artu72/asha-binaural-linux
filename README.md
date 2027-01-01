@@ -478,6 +478,26 @@ systemctl --user restart pipewire pipewire-pulse wireplumber
 sudo systemctl restart bluetooth
 ```
 
+If `dnf` answers "has inferior architecture" and "cannot install both", the
+32-bit (i686) PipeWire packages are installed too (Steam and Wine pull them
+in), and `dnf` upgrades the two architectures only together. All the ASHA
+changes are in the 64-bit Bluetooth plugin, `libspa-bluez5.so` in
+`pipewire-libs`, so you can put just that file in place instead:
+
+```bash
+mkdir -p ~/asha-plugin && cd ~/asha-plugin
+rpm2cpio ~/rpmbuild/RPMS/x86_64/pipewire-libs-1.6.12-*.99.asha*.x86_64.rpm | \
+  cpio -idm ./usr/lib64/spa-0.2/bluez5/libspa-bluez5.so
+sudo cp usr/lib64/spa-0.2/bluez5/libspa-bluez5.so /usr/lib64/spa-0.2/bluez5/
+grep -ac 'joined the running set' /usr/lib64/spa-0.2/bluez5/libspa-bluez5.so  # 1 = patched
+systemctl --user restart pipewire pipewire-pulse wireplumber
+sudo systemctl restart bluetooth
+```
+
+`rpm -q pipewire` then still shows the distribution version (`rpm -V
+pipewire-libs` lists the replaced file), any PipeWire update puts the original
+back, and so does `sudo dnf reinstall pipewire-libs`.
+
 The optional trim (see 4) goes in the same way, as `Patch9008:` after the
 others (it applies on top of the other seven, but we tested it only without the
 leader-loss, volume and first-align patches). To go back to the distribution packages: `sudo dnf distro-sync 'pipewire*'`.
